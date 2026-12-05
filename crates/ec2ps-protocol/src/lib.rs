@@ -17,6 +17,12 @@ pub const DEFAULT_WINDOWS_NAMED_PIPE: &str = r"\\.\pipe\ec2pass";
 /// Default Unix Domain Socket path for daemon IPC.
 pub const DEFAULT_UNIX_SOCKET: &str = "/var/run/ec2pass.sock";
 
+/// `InstanceDetails::ssh_host` for records written before the field existed (all QEMU,
+/// reached through a loopback port forward).
+pub fn default_ssh_host() -> String {
+    "127.0.0.1".to_string()
+}
+
 /// Returns the platform-appropriate default IPC daemon address:
 /// - Windows: Native Named Pipe (`\\.\pipe\ec2pass`)
 /// - Unix / Default: TCP Loopback (`127.0.0.1:50051`)
@@ -150,6 +156,10 @@ pub struct InstanceDetails {
     pub disk_usage_bytes: u64,
     pub disk_total_bytes: u64,
     pub mounts: BTreeMap<String, MountSpec>,
+    /// Host that reaches the guest's sshd: loopback for port-forwarding drivers (QEMU,
+    /// VirtualBox), the guest's own address for bridged drivers (Hyper-V).
+    #[serde(default = "default_ssh_host")]
+    pub ssh_host: String,
     pub ssh_port: u16,
     pub ssh_user: String,
     pub ssh_key_path: String,
@@ -271,6 +281,9 @@ pub enum RpcRequest {
         name: String,
         command: Vec<String>,
         working_dir: Option<String>,
+        /// Bytes piped into the client's stdin, base64-encoded; fed to the guest command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdin: Option<String>,
     },
     ShellInfo {
         name: Option<String>,

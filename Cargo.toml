@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
 
 [workspace.dependencies]
@@ -33,3 +33,4 @@ regex = "1.10"
 base64 = "0.22"
 ring = "0.17"
 libc = "0.2"
+zip = { version = "2", default-features = false, features = ["deflate"] }

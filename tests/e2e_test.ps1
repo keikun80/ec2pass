@@ -14,7 +14,13 @@ if (-not (Test-Path $bin)) {
     Write-Error "ec2pass.exe not found. Run 'cargo build' first."
 }
 
-# Unaccelerated (TCG) hosts, e.g. nested VMs without WHPX, need far longer to boot.
+# Instances run on Hyper-V; the account must be in "Hyper-V Administrators".
+if (-not (Get-Command Get-VMHost -ErrorAction SilentlyContinue)) {
+    Write-Error "Hyper-V is not enabled. See the Windows section of MANUAL.md."
+}
+try { Get-VMHost -ErrorAction Stop | Out-Null } catch {
+    Write-Error "This account cannot manage Hyper-V: $($_.Exception.Message). Add it to 'Hyper-V Administrators' and sign in again."
+}
 $launchTimeout = if ($env:E2E_LAUNCH_TIMEOUT) { $env:E2E_LAUNCH_TIMEOUT } else { "300" }
 
 Write-Host "=== Running ec2pass End-to-End Windows Verification Suite ===" -ForegroundColor Cyan
@@ -27,7 +33,6 @@ $dataDir = ".\data"
 New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
 # The CLI defaults to the named pipe on Windows; point it at this test daemon instead.
 $env:EC2PASS_DAEMON_ADDR = "127.0.0.1:50051"
-$env:EC2PASS_ALLOW_UNACCELERATED = "1"
 $daemonProc = Start-Process -FilePath $daemonBin -ArgumentList "--address", "127.0.0.1:50051", "--data-dir", $dataDir -PassThru -NoNewWindow
 Start-Sleep -Seconds 1
 
@@ -76,6 +81,9 @@ try {
     # Test 7: user-data debugging. A failing script must not fail the launch; the report,
     # trace, guest log and bundle must still be produced.
     Write-Host -NoNewline "[7/8] Testing user-data debug report, --trace and logs... "
+    # 2>&1 on a native exe wraps stderr lines in error records; with "Stop" the first one
+    # (the image progress line) would abort the test.
+    $ErrorActionPreference = "Continue"
     $dbgVm = "$testVm-dbg"
     $udFile = [System.IO.Path]::GetTempFileName()
     # LF line endings: the guest runs this with bash.
@@ -94,6 +102,7 @@ try {
     & $bin logs $dbgVm | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "logs (console) failed" }
     & $bin delete $dbgVm --purge | Out-Null
+    $ErrorActionPreference = "Stop"
     Write-Host "PASSED" -ForegroundColor Green
 
     # Test 8: Stop, snapshot, delete, purge

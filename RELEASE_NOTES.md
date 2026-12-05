@@ -1,5 +1,77 @@
 # InhausLab ec2pass Release Notes
 
+## InhausLab ec2pass 0.2.0 Release Notes
+
+**Release Version**: `0.2.0`  
+**Release Date**: 2026-12-05  
+**Target Architecture**: macOS Darwin (x86_64 / Apple Silicon Universal 2), Linux (x86_64), Windows 11 (x86_64)
+
+---
+
+### Overview
+
+`ec2pass` 0.2.0 runs Windows instances on Hyper-V instead of QEMU, the same driver Multipass uses on Windows. `exec` now quotes arguments and forwards standard input as Multipass does, and the daemon no longer leaks `ssh` processes.
+
+**Breaking change on Windows:** instances created by earlier releases on Windows ran on QEMU and cannot be started by 0.2.0. Delete and purge them before upgrading, and launch them again afterwards. The account running `ec2pass` must be in "Hyper-V Administrators". Linux and macOS are not affected.
+
+---
+
+### Hyper-V is the Windows driver
+
+`ec2pass` now uses the same drivers as Multipass: QEMU on Linux and macOS, Hyper-V on Windows. QEMU is no longer used on Windows.
+
+* New instances on Windows run as Hyper-V Generation 2 VMs named `ec2pass-<instance>`, booted from the Amazon Linux 2023 Hyper-V image (`vhdx`). The image is downloaded as `.vhdx.zip` and unpacked into the image cache.
+* The account running `ec2pass` must be in "Hyper-V Administrators". `packaging/windows/install.ps1`, run as Administrator, adds the installing user; otherwise the daemon stops with instructions.
+* Instances are reached over SSH at the guest's own address on the Hyper-V Default Switch, port 22. `ec2pass shell` and `info` show that address.
+* The serial console is saved to the instance's `console.log`, as with QEMU.
+* `suspend` saves the VM state, snapshots are Hyper-V checkpoints, `clone` copies the current disk, and `purge` removes the VM from Hyper-V.
+* `ec2pass networks` lists Hyper-V virtual switches; `launch --network <switch>` adds a NIC on that switch.
+* On Windows only Amazon Linux 2023 (x86_64) can be launched; other images have no Hyper-V build.
+* Each instance records its driver. A `local.driver` value the host does not support (such as `qemu` on Windows) falls back to the host default. Instances created by earlier releases on Windows (QEMU) must be deleted and launched again.
+
+### Fixes
+
+* A launch that times out now says whether SSH never answered, the guest never reported an address, or cloud-init did not finish, and points to `console.log`.
+* A failed snapshot is no longer left in the instance's snapshot list.
+* `exec` passes several words after `--` to the guest as separate, quoted arguments, as Multipass does. `exec <name> -- sh -c 'a && b'` used to run only `sh -c a`. A single word is still run as a shell script (`exec <name> -- 'a | b'`).
+* `exec -d <dir>` quotes the directory, so a path containing `'` can no longer break or extend the command.
+* `exec` passes piped or redirected input to the guest command. `exec <name> -- bash -s < script.sh` used to run an empty script.
+* On Windows, a guest command that reads stdin (`exec <name> -- cat`) no longer hangs when there is no input.
+* The daemon no longer leaves `ssh`/`scp` processes behind: a guest query that times out kills its `ssh`, and a session to a guest that stops answering ends after about 60 seconds. Before, every `info`/`list` of a guest turned off mid-query could leave one running for good.
+* `version` no longer names Amazon Linux 2023.6 as the default image.
+* A QEMU live snapshot or restore that prints any message is treated as failed, not only messages starting with `Error`.
+
+### Verification
+* Windows 11 (x86_64, Hyper-V): all 8 end-to-end stages pass. The subcommand matrix passes 66 of 68 cases; the two failures were mistakes in the test script and are fixed.
+* Linux and macOS: formatting, clippy and the test suite pass in CI; the drivers there are unchanged from 0.1.4.
+
+---
+
+### Upgrade Guide
+
+#### macOS
+```bash
+curl -fsSL https://github.com/keikun80/ec2pass/releases/download/0.2.0/ec2pass-0.2.0-darwin-universal.tar.gz | tar -xz -C /tmp
+sudo /tmp/ec2pass-0.2.0-darwin-universal/install.sh
+```
+
+#### Linux (Amazon Linux 2023 / Enterprise Linux / Ubuntu)
+```bash
+curl -fsSL https://github.com/keikun80/ec2pass/releases/download/0.2.0/ec2pass-0.2.0-linux-x86_64.tar.gz | tar -xz -C /tmp
+sudo /tmp/ec2pass-0.2.0-linux-x86_64/install.sh
+```
+
+#### Windows 11 (PowerShell)
+Enable Hyper-V first, delete and purge any instances made by an earlier release, then install as Administrator:
+```powershell
+Invoke-WebRequest -Uri https://github.com/keikun80/ec2pass/releases/download/0.2.0/ec2pass-0.2.0-windows-x86_64.zip -OutFile ec2pass.zip
+Expand-Archive -Path ec2pass.zip -DestinationPath $env:TEMP\ec2pass -Force
+& $env:TEMP\ec2pass\ec2pass-0.2.0-windows-x86_64\install.ps1
+```
+Sign out and back in if the installer added you to "Hyper-V Administrators".
+
+---
+
 ## InhausLab ec2pass 0.1.4 Release Notes
 
 **Release Version**: `0.1.4`  

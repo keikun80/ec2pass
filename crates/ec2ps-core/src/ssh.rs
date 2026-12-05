@@ -8,7 +8,29 @@ use ring::signature::KeyPair;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-use crate::defaults::{timeouts, LOOPBACK};
+use crate::defaults::timeouts;
+
+/// Where a guest's sshd is reached from the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshTarget {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+}
+
+impl SshTarget {
+    pub fn from_details(details: &ec2ps_protocol::InstanceDetails) -> Self {
+        Self {
+            host: details.ssh_host.clone(),
+            port: details.ssh_port,
+            user: details.ssh_user.clone(),
+        }
+    }
+
+    fn user_at_host(&self) -> String {
+        format!("{}@{}", self.user, self.host)
+    }
+}
 
 /// File name of the daemon's SSH private key (the public key adds `.pub`).
 pub const KEY_NAME: &str = "id_ed25519_ec2pass";
@@ -46,6 +68,57 @@ fn is_pre_session_ssh_failure(stderr: &str) -> bool {
     ]
     .iter()
     .any(|m| stderr.contains(m))
+}
+
+/// Quotes one word for a POSIX shell. Words made only of characters the shell treats
+/// literally are left as they are, so simple commands stay readable in logs.
+pub fn shell_quote(word: &str) -> String {
+    let literal = |c: char| c.is_ascii_alphanumeric() || "_-./=:,@%+".contains(c);
+    if !word.is_empty() && word.chars().all(literal) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// Builds the command line sshd hands to the guest's shell.
+///
+/// One element is a shell script and is sent unchanged (`exec vm -- 'a && b'`, and every
+/// internal caller). Several elements are an argument vector, as in Multipass: each one is
+/// quoted, so `exec vm -- sh -c 'a && b'` reaches `sh` as three arguments.
+fn remote_command(command: &[String], working_dir: Option<&str>) -> String {
+    let body = match command {
+        [script] => script.clone(),
+        argv => argv
+            .iter()
+            .map(|w| shell_quote(w))
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    match working_dir {
+        Some(wd) => format!("cd {} && {}", shell_quote(wd), body),
+        None => body,
+    }
+}
+
+/// Ends a copy whose guest stopped answering (about 60 s) instead of hanging on it.
+const SCP_KEEPALIVE: [&str; 4] = [
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=4",
+];
+
+/// Encodes bytes piped into `ec2pass exec` for the JSON RPC (`RpcRequest::Exec::stdin`).
+pub fn encode_exec_input(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Decodes `RpcRequest::Exec::stdin`.
+pub fn decode_exec_input(encoded: &str) -> Result<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .context("exec stdin is not valid base64")
 }
 
 pub struct SshManager {
@@ -136,31 +209,48 @@ impl SshManager {
     /// Executes a command inside a running Amazon Linux 2023 VM over SSH.
     pub async fn exec_command(
         &self,
-        _instance_name: &str,
-        _instance_dir: &Path,
-        ssh_port: u16,
-        ssh_user: &str,
+        instance_name: &str,
+        instance_dir: &Path,
+        target: &SshTarget,
         command: &[String],
         working_dir: Option<&str>,
+    ) -> Result<(String, String, i32)> {
+        self.exec_command_with_input(
+            instance_name,
+            instance_dir,
+            target,
+            command,
+            working_dir,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::exec_command`], feeding `input` to the guest command's stdin (closed
+    /// when `None`, so a command reading stdin sees end-of-file instead of waiting).
+    pub async fn exec_command_with_input(
+        &self,
+        _instance_name: &str,
+        _instance_dir: &Path,
+        target: &SshTarget,
+        command: &[String],
+        working_dir: Option<&str>,
+        input: Option<&[u8]>,
     ) -> Result<(String, String, i32)> {
         if command.is_empty() {
             bail!("Command cannot be empty");
         }
 
-        let remote_cmd = if let Some(wd) = working_dir {
-            format!("cd '{}' && {}", wd, command.join(" "))
-        } else {
-            command.join(" ")
-        };
+        let remote_cmd = remote_command(command, working_dir);
 
         let mut last_res = (String::new(), String::new(), 1);
         for attempt in 1..=timeouts::SSH_MAX_ATTEMPTS {
-            let output = Command::new("ssh")
+            let mut child = Command::new("ssh")
                 .args([
                     "-i",
                     &self.private_key_path.to_string_lossy(),
                     "-p",
-                    &ssh_port.to_string(),
+                    &target.port.to_string(),
                     "-o",
                     "StrictHostKeyChecking=no",
                     "-o",
@@ -169,12 +259,43 @@ impl SshManager {
                     "LogLevel=ERROR",
                     "-o",
                     "ConnectTimeout=10",
-                    &format!("{}@{}", ssh_user, LOOPBACK),
+                    // End the session if the guest stops answering (VM turned off or deleted
+                    // mid-command) instead of waiting on the dead connection forever.
+                    "-o",
+                    "ServerAliveInterval=15",
+                    "-o",
+                    "ServerAliveCountMax=4",
+                    &target.user_at_host(),
                     &remote_cmd,
                 ])
-                .output()
-                .await
+                // Always a pipe, closed after any input: Win32 OpenSSH never sends end-of-file
+                // for a NUL stdin, so a guest command that reads stdin (`cat`) would hang.
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                // Callers wrap this in a timeout; dropping the future must not leave ssh running.
+                .kill_on_drop(true)
+                .spawn()
                 .context("Failed to invoke ssh client")?;
+
+            // Write stdin from its own task while the output is read, so a large input and a
+            // large output cannot block each other. A guest command that exits without
+            // reading all of it closes the pipe; that is not an error.
+            let writer = child.stdin.take().map(|mut stdin| {
+                let bytes = input.unwrap_or_default().to_vec();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = stdin.write_all(&bytes).await;
+                    let _ = stdin.shutdown().await;
+                })
+            });
+            let output = child
+                .wait_with_output()
+                .await
+                .context("Failed to wait for ssh client")?;
+            if let Some(w) = writer {
+                let _ = w.await;
+            }
 
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -199,8 +320,7 @@ impl SshManager {
         &self,
         instance_name: &str,
         instance_dir: &Path,
-        ssh_port: u16,
-        ssh_user: &str,
+        target: &SshTarget,
         timeout_secs: u64,
     ) -> Result<()> {
         let start = std::time::Instant::now();
@@ -212,7 +332,7 @@ impl SshManager {
             let elapsed = start.elapsed().as_secs();
 
             // 1. Check if SSH TCP port is open
-            let addr = format!("{}:{}", LOOPBACK, ssh_port);
+            let addr = format!("{}:{}", target.host, target.port);
             if let Ok(Ok(_)) = tokio::time::timeout(
                 timeouts::SSH_TCP_PROBE,
                 tokio::net::TcpStream::connect(&addr),
@@ -222,21 +342,15 @@ impl SshManager {
                 // 2. Check if SSH authentication succeeds and cloud-init status is ready
                 let check_cmd = vec!["cloud-init status --wait || true".to_string()];
                 if let Ok((stdout, _stderr, code)) = self
-                    .exec_command(
-                        instance_name,
-                        instance_dir,
-                        ssh_port,
-                        ssh_user,
-                        &check_cmd,
-                        None,
-                    )
+                    .exec_command(instance_name, instance_dir, target, &check_cmd, None)
                     .await
                 {
                     if code == 0 || stdout.contains("done") || stdout.contains("status:") {
                         tracing::info!(
-                            "Instance '{}' is ready (SSH port {} responded after {}s, {} attempts)",
+                            "Instance '{}' is ready (SSH {}:{} responded after {}s, {} attempts)",
                             instance_name,
-                            ssh_port,
+                            target.host,
+                            target.port,
                             elapsed,
                             attempts
                         );
@@ -249,20 +363,19 @@ impl SshManager {
         }
 
         bail!(
-            "Timed out waiting for instance '{}' to become ready (SSH port {} not responding or cloud-init incomplete after {} seconds).",
+            "Timed out waiting for instance '{}' to become ready (SSH {}:{} not responding or cloud-init incomplete after {} seconds).",
             instance_name,
-            ssh_port,
+            target.host,
+            target.port,
             timeout_secs
         )
     }
 
     /// Transfers files or directories between Host and Guest (`ec2pass transfer`).
-    #[allow(clippy::too_many_arguments)]
     pub async fn transfer_path(
         &self,
         instance_dir: &Path,
-        ssh_port: u16,
-        ssh_user: &str,
+        target: &SshTarget,
         src: &str,
         dst: &str,
         recursive: bool,
@@ -278,11 +391,10 @@ impl SshManager {
                                 .exec_command(
                                     "instance",
                                     instance_dir,
-                                    ssh_port,
-                                    ssh_user,
+                                    target,
                                     &[format!(
                                         "sudo mkdir -p '{}' && sudo chown -R {}:{} '{}'",
-                                        p_str, ssh_user, ssh_user, p_str
+                                        p_str, target.user, target.user, p_str
                                     )],
                                     None,
                                 )
@@ -300,18 +412,19 @@ impl SshManager {
         let format_scp_endpoint = |spec: &str| -> String {
             if let Some((inst, guest_path)) = spec.split_once(':') {
                 if inst.len() > 1 && !inst.contains('/') && !inst.contains('\\') {
-                    return format!("{}@{}:{}", ssh_user, LOOPBACK, guest_path);
+                    return format!("{}:{}", target.user_at_host(), guest_path);
                 }
             }
             spec.to_string()
         };
 
         let mut cmd = Command::new("scp");
+        cmd.kill_on_drop(true).args(SCP_KEEPALIVE);
         cmd.args([
             "-i",
             &self.private_key_path.to_string_lossy(),
             "-P",
-            &ssh_port.to_string(),
+            &target.port.to_string(),
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
@@ -335,8 +448,7 @@ impl SshManager {
     pub async fn sync_mount(
         &self,
         instance_dir: &Path,
-        ssh_port: u16,
-        ssh_user: &str,
+        target: &SshTarget,
         host_src: &str,
         guest_target: &str,
         mount_tag: Option<&str>,
@@ -349,18 +461,11 @@ impl SshManager {
         // 1. Ensure target directory exists in guest with proper ownership and write permissions
         let mkdir_cmd = vec![format!(
             "sudo mkdir -p '{0}' && sudo chown -R {1}:{1} '{0}' && sudo chmod -R u+w '{0}'",
-            guest_target, ssh_user
+            guest_target, target.user
         )];
-        self.exec_command(
-            "instance",
-            instance_dir,
-            ssh_port,
-            ssh_user,
-            &mkdir_cmd,
-            None,
-        )
-        .await
-        .context("Failed to initialize target mount directory in guest")?;
+        self.exec_command("instance", instance_dir, target, &mkdir_cmd, None)
+            .await
+            .context("Failed to initialize target mount directory in guest")?;
 
         // 2. If a mount_tag is supplied, attempt kernel 9p mount
         let mut mounted_9p = false;
@@ -370,7 +475,7 @@ impl SshManager {
                 guest_target, tag
             )];
             if let Ok((_out, _err, code)) = self
-                .exec_command("instance", instance_dir, ssh_port, ssh_user, &mnt_cmd, None)
+                .exec_command("instance", instance_dir, target, &mnt_cmd, None)
                 .await
             {
                 if code == 0 {
@@ -388,11 +493,12 @@ impl SshManager {
             };
 
             let mut cmd = Command::new("scp");
+            cmd.kill_on_drop(true).args(SCP_KEEPALIVE);
             cmd.args([
                 "-i",
                 &self.private_key_path.to_string_lossy(),
                 "-P",
-                &ssh_port.to_string(),
+                &target.port.to_string(),
                 "-o",
                 "StrictHostKeyChecking=no",
                 "-o",
@@ -401,7 +507,7 @@ impl SshManager {
                 "LogLevel=ERROR",
                 "-r",
                 &scp_src,
-                &format!("{}@{}:{}", ssh_user, LOOPBACK, guest_target),
+                &format!("{}:{}", target.user_at_host(), guest_target),
             ]);
 
             let status = cmd
@@ -536,6 +642,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn words(ws: &[&str]) -> Vec<String> {
+        ws.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn test_exec_input_round_trip() {
+        let bytes: Vec<u8> = (0..=255u8).chain(*b"#!/bin/bash\necho hi\n").collect();
+        let encoded = encode_exec_input(&bytes);
+        assert_eq!(decode_exec_input(&encoded).unwrap(), bytes);
+        assert!(decode_exec_input("not base64!").is_err());
+    }
+
+    #[test]
+    fn test_exec_request_without_stdin_still_parses() {
+        // A client from an earlier release sends no `stdin` field.
+        let req: ec2ps_protocol::RpcRequest =
+            serde_json::from_str(r#"{"Exec":{"name":"vm","command":["ls"],"working_dir":null}}"#)
+                .unwrap();
+        match req {
+            ec2ps_protocol::RpcRequest::Exec { stdin, .. } => assert!(stdin.is_none()),
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_shell_quote() {
+        assert_eq!(shell_quote("ls"), "ls");
+        assert_eq!(shell_quote("/etc/os-release"), "/etc/os-release");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("$HOME"), "'$HOME'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn test_remote_command_single_element_is_a_script() {
+        assert_eq!(
+            remote_command(&words(&["echo hi > /tmp/x && cat /tmp/x"]), None),
+            "echo hi > /tmp/x && cat /tmp/x"
+        );
+    }
+
+    #[test]
+    fn test_remote_command_quotes_each_argument() {
+        assert_eq!(
+            remote_command(&words(&["sh", "-c", "test ! -f /tmp/c && echo ok"]), None),
+            "sh -c 'test ! -f /tmp/c && echo ok'"
+        );
+        assert_eq!(
+            remote_command(&words(&["echo", "it's", ""]), None),
+            r"echo 'it'\''s' ''"
+        );
+    }
+
+    #[test]
+    fn test_remote_command_quotes_working_directory() {
+        assert_eq!(
+            remote_command(&words(&["pwd"]), Some("/home/ec2-user/my dir")),
+            "cd '/home/ec2-user/my dir' && pwd"
+        );
+        assert_eq!(
+            remote_command(&words(&["ls"]), Some("/tmp/x'; rm -rf ~; '")),
+            r"cd '/tmp/x'\''; rm -rf ~; '\''' && ls"
+        );
     }
 
     #[test]

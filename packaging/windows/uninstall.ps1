@@ -90,6 +90,15 @@ foreach ($rp in $regPaths) {
 # 6. Optional: Purge VM instance data & images if requested
 if ($PurgeData) {
     Write-Host "[Data Purge] Removing virtual machine images and configuration..." -ForegroundColor DarkYellow
+    # Hyper-V VMs created by ec2pass are named ec2pass-<instance>; unregister them before
+    # their disks are deleted.
+    if (Get-Command Get-VM -ErrorAction SilentlyContinue) {
+        Get-VM -Name "ec2pass-*" -ErrorAction SilentlyContinue | ForEach-Object {
+            Stop-VM -VM $_ -TurnOff -Force -ErrorAction SilentlyContinue
+            Remove-VM -VM $_ -Force -ErrorAction SilentlyContinue
+            Write-Host "  Removed Hyper-V VM: $($_.Name)" -ForegroundColor Green
+        }
+    }
     $dataDirs = @(
         (Join-Path $env:LOCALAPPDATA "ec2pass"),
         (Join-Path $env:USERPROFILE ".ec2pass"),

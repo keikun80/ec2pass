@@ -1,5 +1,6 @@
 ﻿# PowerShell Installer for InhausLab ec2pass on Windows
-# Enforces Hyper-V / WHPX hardware acceleration as a mandatory prerequisite.
+# ec2pass runs instances with Hyper-V (as Multipass does). Hyper-V must be enabled and the
+# user must belong to "Hyper-V Administrators" (SID S-1-5-32-578).
 param (
     [string]$InstallDir = "",
     [switch]$Silent = $false,
@@ -25,58 +26,43 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
 }
 Write-Host "Target Directory: $InstallDir" -ForegroundColor Yellow
 
-# 2. Hypervisor Prerequisite Check (QEMU primary, WHPX / Hyper-V supported)
-Write-Host "`n[1/5] Checking Hypervisor engine status (QEMU / WHPX / Hyper-V)..." -ForegroundColor Gray
-$hypervReady = $false
+# 2. Hyper-V Prerequisite Check
+Write-Host "`n[1/5] Checking Hyper-V..." -ForegroundColor Gray
+$hypervAdminsSid = "S-1-5-32-578"
+$hypervInstalled = [bool](Get-Command Get-VMHost -ErrorAction SilentlyContinue)
+$needsRelogin = $false
 
-# 2.1 Check QEMU virtualization engine (Primary Engine for ec2pass)
-$qemuCandidates = @(
-    "qemu-system-x86_64.exe",
-    "$env:ProgramFiles\qemu\qemu-system-x86_64.exe",
-    "${env:ProgramFiles(x86)}\qemu\qemu-system-x86_64.exe"
-)
-foreach ($qc in $qemuCandidates) {
-    if ((Get-Command $qc -ErrorAction SilentlyContinue) -or (Test-Path $qc)) {
-        $hypervReady = $true
-        Write-Host "  [OK] QEMU virtualization engine detected ($qc)." -ForegroundColor Green
-        break
+if ($hypervInstalled) {
+    Write-Host "  [OK] Hyper-V is enabled." -ForegroundColor Green
+    $inGroup = ([Security.Principal.WindowsIdentity]::GetCurrent().Groups | ForEach-Object { $_.Value }) -contains $hypervAdminsSid
+    if ($inGroup -or $isAdmin) {
+        Write-Host "  [OK] This account may manage Hyper-V." -ForegroundColor Green
     }
-}
-
-# 2.2 Check Windows Hypervisor Platform (WHPX)
-if (-not $hypervReady) {
-    try {
-        $whpxFeature = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue
-        if ($whpxFeature -and $whpxFeature.State -eq "Enabled") {
-            $hypervReady = $true
-            Write-Host "  [OK] Windows Hypervisor Platform (WHPX) is active." -ForegroundColor Green
+    if (-not $inGroup -and $isAdmin) {
+        # Elevated: add the installing user so the daemon can run Hyper-V without elevation.
+        $member = "$env:USERDOMAIN\$env:USERNAME"
+        try {
+            Add-LocalGroupMember -SID $hypervAdminsSid -Member $member -ErrorAction Stop
+            Write-Host "  [OK] Added $member to 'Hyper-V Administrators'. Sign out and back in before using ec2pass." -ForegroundColor Yellow
+            $needsRelogin = $true
+        } catch {
+            if ($_.Exception.Message -notmatch "already a member") {
+                Write-Warning "Could not add $member to 'Hyper-V Administrators': $($_.Exception.Message)"
+            }
         }
-    } catch {}
-}
-
-# 2.3 Check Native Hyper-V
-if (-not $hypervReady) {
-    try {
-        $hypervFeature = Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -ErrorAction SilentlyContinue
-        if ($hypervFeature -and $hypervFeature.State -eq "Enabled") {
-            $hypervReady = $true
-            Write-Host "  [OK] Hyper-V native virtualization feature is active." -ForegroundColor Green
-        }
-    } catch {}
-}
-
-if (-not $hypervReady -and -not $SkipHypervCheck) {
+    } elseif (-not $inGroup) {
+        Write-Host "  [WARN] This account is not in 'Hyper-V Administrators'. In an Administrator PowerShell run:" -ForegroundColor Yellow
+        Write-Host "         Add-LocalGroupMember -SID $hypervAdminsSid -Member `"$env:USERDOMAIN\$env:USERNAME`"" -ForegroundColor Cyan
+        Write-Host "         then sign out and back in." -ForegroundColor Yellow
+    }
+} elseif (-not $SkipHypervCheck) {
     Write-Host "`n================================================================" -ForegroundColor Red
-    Write-Host " [ERROR] Required hypervisor (Hyper-V or WHPX) is not enabled." -ForegroundColor Red
-    Write-Host " ec2pass strictly requires hardware virtualization without simulation." -ForegroundColor Red
+    Write-Host " [ERROR] Hyper-V is not enabled." -ForegroundColor Red
+    Write-Host " ec2pass runs instances with Hyper-V on Windows (Pro, Enterprise or Education)." -ForegroundColor Red
     Write-Host "`n ▶ Resolution (Run in an elevated Administrator PowerShell):" -ForegroundColor Yellow
-    Write-Host "   1. Enable Hyper-V (Windows Pro / Enterprise):" -ForegroundColor White
+    Write-Host "   1. Enable Hyper-V, then restart Windows:" -ForegroundColor White
     Write-Host "      Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All" -ForegroundColor Cyan
-    Write-Host "   2. Enable Windows Hypervisor Platform (Windows Home, etc.):" -ForegroundColor White
-    Write-Host "      Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All" -ForegroundColor Cyan
-    Write-Host "   3. Install QEMU:" -ForegroundColor White
-    Write-Host "      winget install SoftwareFreedomConservancy.QEMU" -ForegroundColor Cyan
-    Write-Host "`n After configuration, reboot the system and re-run this installer." -ForegroundColor Yellow
+    Write-Host "   2. Re-run this installer as Administrator to grant your account Hyper-V access." -ForegroundColor White
     Write-Host "================================================================" -ForegroundColor Red
     if (-not $Silent) {
         Read-Host "Press Enter to exit installer..."
@@ -158,6 +144,9 @@ try {
 # 6. Verify Installation
 Write-Host "`n[5/5] Installation verification..." -ForegroundColor Gray
 Write-Host "InhausLab ec2pass installation complete!" -ForegroundColor Green
+if ($needsRelogin) {
+    Write-Host "Sign out and back in first so your Hyper-V access takes effect." -ForegroundColor Yellow
+}
 Write-Host "Commands available in new terminal sessions:"
 Write-Host "  ec2pass version"
 Write-Host "  ec2pass find"
