@@ -1,5 +1,25 @@
 # InhausLab ec2pass Release Notes
 
+## Unreleased
+
+### Hyper-V is the Windows driver
+
+`ec2pass` now uses the same drivers as Multipass: QEMU on Linux and macOS, Hyper-V on Windows. QEMU is no longer used on Windows.
+
+* New instances on Windows run as Hyper-V Generation 2 VMs named `ec2pass-<instance>`, booted from the Amazon Linux 2023 Hyper-V image (`vhdx`). The image is downloaded as `.vhdx.zip` and unpacked into the image cache.
+* The account running `ec2pass` must be in "Hyper-V Administrators". `packaging/windows/install.ps1`, run as Administrator, adds the installing user; otherwise the daemon stops with instructions.
+* Instances are reached over SSH at the guest's own address on the Hyper-V Default Switch, port 22. `ec2pass shell` and `info` show that address.
+* The serial console is saved to the instance's `console.log`, as with QEMU.
+* `suspend` saves the VM state, snapshots are Hyper-V checkpoints, `clone` copies the current disk, and `purge` removes the VM from Hyper-V.
+* `ec2pass networks` lists Hyper-V virtual switches; `launch --network <switch>` adds a NIC on that switch.
+* On Windows only Amazon Linux 2023 (x86_64) can be launched; other images have no Hyper-V build.
+* Each instance records its driver. A `local.driver` value the host does not support (such as `qemu` on Windows) falls back to the host default. Instances created by earlier releases on Windows (QEMU) must be deleted and launched again.
+
+### Fixes
+
+* A launch that times out now says whether SSH never answered, the guest never reported an address, or cloud-init did not finish, and points to `console.log`.
+* A failed snapshot is no longer left in the instance's snapshot list.
+
 ## InhausLab ec2pass 0.1.4 Release Notes
 
 **Release Version**: `0.1.4`  

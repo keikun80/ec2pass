@@ -57,21 +57,19 @@ the macOS kernel Hypervisor.framework (HVF) hardware acceleration.
 
 pub const WINDOWS_GUIDE: &str = r#"
 ================================================================================
-[PREREQUISITE MISSING] Windows virtualization engine (QEMU) was not detected.
-ec2pass primarily centers on QEMU with WHPX / TCG hardware acceleration on Windows.
-(Simulation/mock mode is not supported).
+[PREREQUISITE MISSING] Hyper-V is not usable on this Windows system.
+ec2pass runs instances with Hyper-V on Windows (Windows 10/11 Pro, Enterprise or
+Education, or Windows Server). Windows Home editions do not include Hyper-V.
 
-▶ Resolution steps:
-  1. [Recommended] Install QEMU for Windows:
-     winget install SoftwareFreedomConservancy.QEMU
-     (or download installer from https://www.qemu.org/download/#windows)
+▶ Resolution steps (Administrator PowerShell):
+  1. Enable Hyper-V, then restart Windows:
+       Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All
 
-  2. Enable Windows Hypervisor Platform (WHPX) for hardware acceleration:
-     Open an Administrator PowerShell and run:
-       Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All
+  2. Add your account to "Hyper-V Administrators", then sign out and back in:
+       Add-LocalGroupMember -SID S-1-5-32-578 -Member "$env:USERDOMAIN\$env:USERNAME"
 
-  3. Verify installation:
-     qemu-system-x86_64 --version
+  3. Verify (as your normal user):
+       Get-VMHost
 ================================================================================
 "#;
 

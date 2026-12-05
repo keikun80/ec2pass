@@ -644,7 +644,51 @@ impl ImageVault {
         self.resolve_image_with_version(query, None).await
     }
 
-    /// Ensures the base `.qcow2` image exists in the local vault cache.
+    /// Points a resolved catalog entry at the image a driver boots. QEMU uses the KVM `qcow2`
+    /// images as resolved; Hyper-V needs the AL2023 Hyper-V build of the same release.
+    pub async fn adapt_for_format(
+        &self,
+        mut entry: ImageCatalogEntry,
+        format: crate::hypervisor::ImageFormat,
+    ) -> Result<ImageCatalogEntry> {
+        if format == crate::hypervisor::ImageFormat::Qcow2 {
+            return Ok(entry);
+        }
+        let url = entry.download_url.to_lowercase();
+        if url.ends_with(".vhdx") || url.ends_with(".vhdx.zip") {
+            return Ok(entry);
+        }
+        let Some((dir, filename)) = hyperv_image_for(&entry.download_url) else {
+            bail!(
+                "Image '{}' has no Hyper-V build. The Hyper-V driver supports Amazon Linux 2023 (x86_64) \
+                 releases, or a local/remote .vhdx or .vhdx.zip image.",
+                entry.release
+            );
+        };
+
+        entry.sha256 = String::new();
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(crate::defaults::timeouts::HTTP_PROBE)
+            .build()
+        {
+            if let Ok(resp) = client.get(format!("{}SHA256SUMS", dir)).send().await {
+                if resp.status().is_success() {
+                    if let Ok(sums) = resp.text().await {
+                        if let Some(hash) = find_sha256(&sums, &filename) {
+                            entry.sha256 = hash;
+                        }
+                    }
+                }
+            }
+        }
+        entry.download_url = format!("{}{}", dir, filename);
+        entry.size_bytes = 535_000_000;
+        entry.description = entry.description.replace("KVM", "Hyper-V");
+        Ok(entry)
+    }
+
+    /// Ensures the base image exists in the local vault cache and returns its path. Zipped
+    /// images (`.vhdx.zip`) are extracted and the archive is removed.
     pub async fn ensure_base_image<F>(
         &self,
         entry: &ImageCatalogEntry,
@@ -666,9 +710,14 @@ impl ImageVault {
             .next()
             .unwrap_or("al2023-kvm.qcow2");
         let target_path = self.cache_dir.join(filename);
+        // What launch boots: the download itself, or the image inside a zip archive.
+        let image_path = match filename.strip_suffix(".zip") {
+            Some(inner) => self.cache_dir.join(inner),
+            None => target_path.clone(),
+        };
 
-        if target_path.exists() {
-            if let Ok(meta) = fs::metadata(&target_path).await {
+        if image_path.exists() {
+            if let Ok(meta) = fs::metadata(&image_path).await {
                 // Ensure the cached image is a full valid image (real AL2023 images are > 100MB)
                 // rather than an interrupted download or a 4KB stub.
                 if meta.len() > 10_000_000 {
@@ -676,10 +725,10 @@ impl ImageVault {
                         &format!("Found cached image '{}' in ImageVault", entry.release),
                         None,
                     );
-                    return Ok(target_path);
+                    return Ok(image_path);
                 }
             }
-            let _ = fs::remove_file(&target_path).await;
+            let _ = fs::remove_file(&image_path).await;
         }
 
         // Real network download from Amazon Linux 2023 CDN
@@ -714,7 +763,7 @@ impl ImageVault {
         }
 
         let total_size = resp.content_length().unwrap_or(entry.size_bytes);
-        let tmp_path = target_path.with_extension("qcow2.part");
+        let tmp_path = self.cache_dir.join(format!("{}.part", filename));
         let mut file = File::create(&tmp_path).await?;
         let mut stream = resp.bytes_stream();
         let mut downloaded: u64 = 0;
@@ -784,17 +833,133 @@ impl ImageVault {
         }
 
         fs::rename(&tmp_path, &target_path).await?;
-        let sha_path = target_path.with_extension("qcow2.sha256");
+        let sha_path = self.cache_dir.join(format!("{}.sha256", filename));
         let _ = fs::write(&sha_path, format!("{}  {}\n", computed_hash, filename)).await;
 
+        if image_path != target_path {
+            on_progress("Extracting image...", Some(100));
+            let (archive, dest) = (target_path.clone(), image_path.clone());
+            tokio::task::spawn_blocking(move || extract_disk_image(&archive, &dest))
+                .await
+                .context("Image extraction task failed")??;
+            let _ = fs::remove_file(&target_path).await;
+        }
+
         on_progress("Download complete.", Some(100));
-        Ok(target_path)
+        Ok(image_path)
     }
+}
+
+/// Maps an AL2023 x86_64 KVM image URL to the CDN directory and file name of the Hyper-V
+/// image of the same release. `None` for any other image.
+pub fn hyperv_image_for(kvm_url: &str) -> Option<(String, String)> {
+    let re =
+        Regex::new(r"/al2023-kvm-([0-9]+\.[0-9.]+[0-9])-kernel-([0-9.]+)-x86_64\.xfs\.gpt\.qcow2$")
+            .ok()?;
+    let caps = re.captures(kvm_url)?;
+    let (ver, kver) = (&caps[1], &caps[2]);
+    Some((
+        format!("{}{}/hyperv/", AL2023_CDN_BASE, ver),
+        format!(
+            "al2023-hyperv-{}-kernel-{}-x86_64.xfs.gpt.vhdx.zip",
+            ver, kver
+        ),
+    ))
+}
+
+/// Hash for `filename` in a `SHA256SUMS` listing.
+fn find_sha256(sums: &str, filename: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let (hash, fname) = (parts.next()?, parts.next()?);
+        (fname.trim_start_matches('*') == filename).then(|| hash.to_lowercase())
+    })
+}
+
+/// Extracts the disk image (`.vhdx`, `.vhd`, `.qcow2`, `.img`) from a zip archive to `dest`.
+fn extract_disk_image(archive_path: &Path, dest: &Path) -> Result<()> {
+    let file = std::fs::File::open(archive_path)
+        .with_context(|| format!("Failed to open {}", archive_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("{} is not a valid zip archive", archive_path.display()))?;
+    let index = (0..archive.len())
+        .find(|&i| {
+            archive.by_index(i).is_ok_and(|f| {
+                let name = f.name().to_lowercase();
+                [".vhdx", ".vhd", ".qcow2", ".img"]
+                    .iter()
+                    .any(|ext| name.ends_with(ext))
+            })
+        })
+        .with_context(|| format!("No disk image found in {}", archive_path.display()))?;
+    let mut entry = archive.by_index(index)?;
+    let tmp = dest.with_file_name(format!(
+        "{}.part",
+        dest.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let mut out = std::fs::File::create(&tmp)?;
+    std::io::copy(&mut entry, &mut out)
+        .with_context(|| format!("Failed to extract {}", entry.name()))?;
+    out.sync_all()?;
+    drop(out);
+    std::fs::rename(&tmp, dest)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_hyperv_image_for_al2023_kvm_url() {
+        let (dir, file) = hyperv_image_for(
+            "https://cdn.amazonlinux.com/al2023/os-images/latest/kvm/al2023-kvm-2023.12.20261204.0-kernel-6.1-x86_64.xfs.gpt.qcow2",
+        )
+        .unwrap();
+        assert_eq!(
+            dir,
+            "https://cdn.amazonlinux.com/al2023/os-images/2023.12.20261204.0/hyperv/"
+        );
+        assert_eq!(
+            file,
+            "al2023-hyperv-2023.12.20261204.0-kernel-6.1-x86_64.xfs.gpt.vhdx.zip"
+        );
+        // Minimal, arm64 and other distros have no Hyper-V build.
+        assert!(hyperv_image_for("https://cdn.amazonlinux.com/al2023/os-images/latest/kvm-minimal/al2023-kvm-minimal-2023.12.20261120.0-kernel-6.1-x86_64.xfs.gpt.qcow2").is_none());
+        assert!(hyperv_image_for("https://cdn.amazonlinux.com/al2023/os-images/latest/kvm-arm64/al2023-kvm-2023.12.20261120.0-kernel-6.1-arm64.xfs.gpt.qcow2").is_none());
+        assert!(hyperv_image_for(&UBUNTU_LATEST_IMAGE.for_arch("x86_64")).is_none());
+    }
+
+    #[test]
+    fn test_find_sha256() {
+        let sums = "abc123  other.zip\nDEF456 *al2023-hyperv-x.vhdx.zip\n";
+        assert_eq!(
+            find_sha256(sums, "al2023-hyperv-x.vhdx.zip").as_deref(),
+            Some("def456")
+        );
+        assert_eq!(find_sha256(sums, "missing"), None);
+    }
+
+    #[test]
+    fn test_extract_disk_image_from_zip() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ec2ps_zip_test_{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("img.vhdx.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("README.txt", opts).unwrap();
+            zw.write_all(b"readme").unwrap();
+            zw.start_file("disk.vhdx", opts).unwrap();
+            zw.write_all(b"vhdx-bytes").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest = dir.join("img.vhdx");
+        extract_disk_image(&zip_path, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"vhdx-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_builtin_catalog_has_al2023() {

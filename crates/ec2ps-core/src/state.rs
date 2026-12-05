@@ -27,7 +27,18 @@ pub struct InstanceRecord {
     /// Launched with `--trace`: user-data bash scripts are xtraced in the guest.
     #[serde(default)]
     pub trace: bool,
+    /// Driver that created and runs this instance (`qemu`, `hyperv`). Records written before
+    /// drivers were selectable were all QEMU.
+    #[serde(default = "legacy_driver_name")]
+    pub driver: String,
 }
+
+fn legacy_driver_name() -> String {
+    "qemu".to_string()
+}
+
+/// Setting key naming the driver used for new instances.
+pub const DRIVER_KEY: &str = "local.driver";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -43,7 +54,10 @@ impl Default for PersistentState {
     fn default() -> Self {
         let mut settings = BTreeMap::new();
         settings.insert("client.primary-name".to_string(), "primary".to_string());
-        settings.insert("local.driver".to_string(), "qemu".to_string());
+        settings.insert(
+            DRIVER_KEY.to_string(),
+            crate::hypervisor::default_driver_name().to_string(),
+        );
         settings.insert("local.bridged-network".to_string(), "".to_string());
         settings.insert("local.passphrase".to_string(), "false".to_string());
         settings.insert(
@@ -84,11 +98,28 @@ impl StateStore {
     pub fn load_or_create(data_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(data_dir)?;
         let state_file = data_dir.join("state.json");
-        let data = if state_file.exists() {
+        let mut data = if state_file.exists() {
             Self::read_state_or_recover(&state_file)?
         } else {
             PersistentState::default()
         };
+
+        // A driver setting this host no longer supports (e.g. `qemu` on Windows, written by
+        // older releases) falls back to the host default so new launches keep working.
+        let supported = crate::hypervisor::supported_driver_names();
+        let configured = data.settings.get(DRIVER_KEY).cloned().unwrap_or_default();
+        if !supported.contains(&configured.as_str()) {
+            let fallback = crate::hypervisor::default_driver_name();
+            if !configured.is_empty() {
+                tracing::warn!(
+                    "Driver '{}' is not supported on this host; using '{}' for new instances",
+                    configured,
+                    fallback
+                );
+            }
+            data.settings
+                .insert(DRIVER_KEY.to_string(), fallback.to_string());
+        }
 
         let store = Self { state_file, data };
         store.save()?;
@@ -196,7 +227,18 @@ impl StateStore {
             .unwrap_or(default)
     }
 
+    /// The driver new instances are created with.
+    pub fn active_driver_name(&self) -> String {
+        self.data
+            .settings
+            .get(DRIVER_KEY)
+            .cloned()
+            .unwrap_or_else(|| crate::hypervisor::default_driver_name().to_string())
+    }
+
     /// Host ports already assigned to existing instances (SSH forwards and QMP sockets).
+    /// Drivers that reach the guest directly record guest port 22 and QMP port 0; both are
+    /// below every port base, so they never collide with an allocation.
     fn reserved_ports(&self) -> std::collections::HashSet<u16> {
         self.data
             .instances
@@ -353,6 +395,22 @@ impl StateStore {
             self.data
                 .settings
                 .insert("local._passphrase_secret".to_string(), value.to_string());
+            self.save()?;
+            return Ok(());
+        }
+
+        if key == DRIVER_KEY {
+            let supported = crate::hypervisor::supported_driver_names();
+            if !supported.contains(&value) {
+                bail!(
+                    "Driver '{}' is not supported on this host. Supported drivers: {}",
+                    value,
+                    supported.join(", ")
+                );
+            }
+            self.data
+                .settings
+                .insert(key.to_string(), value.to_string());
             self.save()?;
             return Ok(());
         }
@@ -583,6 +641,7 @@ mod tests {
             disk_usage_bytes: 0,
             disk_total_bytes: disk_bytes,
             mounts: BTreeMap::new(),
+            ssh_host: "127.0.0.1".to_string(),
             ssh_port: 10022,
             ssh_user: "ec2-user".to_string(),
             ssh_key_path: "/dummy/key".to_string(),
@@ -601,7 +660,52 @@ mod tests {
             cloud_init_yaml: None,
             networks: Vec::new(),
             trace: false,
+            driver: "qemu".to_string(),
         }
+    }
+
+    #[test]
+    fn test_record_without_driver_field_is_qemu() {
+        let rec = dummy_instance_record("old", Path::new("/tmp"), InstanceState::Stopped, 1);
+        let mut json = serde_json::to_value(&rec).unwrap();
+        json.as_object_mut().unwrap().remove("driver");
+        json["details"].as_object_mut().unwrap().remove("ssh_host");
+        let parsed: InstanceRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.driver, "qemu");
+        assert_eq!(parsed.details.ssh_host, "127.0.0.1");
+    }
+
+    #[test]
+    fn test_driver_setting_is_validated() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ec2ps_test_driver_{}", rand::random::<u32>()));
+        let mut store = StateStore::load_or_create(&tmp_dir).unwrap();
+        assert_eq!(
+            store.active_driver_name(),
+            crate::hypervisor::default_driver_name()
+        );
+        assert!(store.set_setting(DRIVER_KEY, "no-such-driver").is_err());
+        let default = crate::hypervisor::default_driver_name();
+        store.set_setting(DRIVER_KEY, default).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_unsupported_driver_setting_falls_back_on_load() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ec2ps_test_driver_fb_{}", rand::random::<u32>()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(
+            tmp_dir.join("state.json"),
+            r#"{"settings":{"local.driver":"no-such-driver"}}"#,
+        )
+        .unwrap();
+        let store = StateStore::load_or_create(&tmp_dir).unwrap();
+        assert_eq!(
+            store.active_driver_name(),
+            crate::hypervisor::default_driver_name()
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

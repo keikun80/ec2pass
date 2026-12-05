@@ -39,50 +39,6 @@ const AARCH64_UEFI_FIRMWARE_PATHS: &[&str] = &[
     r"C:\Program Files\qemu\share\edk2-aarch64-code.fd",
 ];
 
-/// Whether the Windows Hypervisor Platform (WHPX) is usable, asked the same way QEMU asks.
-/// WinHvPlatform.dll is loaded dynamically because it only exists when the optional
-/// "Windows Hypervisor Platform" feature is installed.
-#[cfg(windows)]
-fn whpx_available() -> bool {
-    use std::sync::OnceLock;
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        // HRESULT WHvGetCapability(WHV_CAPABILITY_CODE, VOID*, UINT32, UINT32*)
-        type WhvGetCapability =
-            unsafe extern "system" fn(i32, *mut std::ffi::c_void, u32, *mut u32) -> i32;
-        const WHV_CAPABILITY_CODE_HYPERVISOR_PRESENT: i32 = 0;
-        let dll: Vec<u16> = "WinHvPlatform.dll\0".encode_utf16().collect();
-        // SAFETY: the function pointer comes from the documented WHvGetCapability export and
-        // is called with a 4-byte BOOL buffer, as the API requires for this capability code.
-        unsafe {
-            let module = LoadLibraryW(dll.as_ptr());
-            if module.is_null() {
-                return false;
-            }
-            let Some(proc_addr) = GetProcAddress(module, c"WHvGetCapability".as_ptr().cast())
-            else {
-                return false;
-            };
-            let get_capability: WhvGetCapability = std::mem::transmute(proc_addr);
-            let mut present: i32 = 0;
-            let mut written: u32 = 0;
-            let hr = get_capability(
-                WHV_CAPABILITY_CODE_HYPERVISOR_PRESENT,
-                (&mut present as *mut i32).cast(),
-                std::mem::size_of::<i32>() as u32,
-                &mut written,
-            );
-            hr >= 0 && present != 0
-        }
-    })
-}
-
-#[cfg(not(windows))]
-fn whpx_available() -> bool {
-    false
-}
-
 /// File in the instance directory that receives QEMU's stderr.
 pub const QEMU_LOG_NAME: &str = "qemu.log";
 
@@ -399,25 +355,8 @@ impl QemuDriver {
                 "-cpu".to_string(),
                 "host".to_string(),
             ]);
-        } else if cfg!(target_os = "windows") {
-            if whpx_available() {
-                args.extend([
-                    "-accel".to_string(),
-                    "whpx,kernel-irqchip=off".to_string(),
-                    "-accel".to_string(),
-                    "tcg".to_string(),
-                ]);
-            } else {
-                // Without WHPX, QEMU's default qemu64 CPU lacks x86-64-v2, so modern distros
-                // (AL2023, RHEL 9 family) panic in init. Emulate every feature TCG supports.
-                args.extend([
-                    "-accel".to_string(),
-                    "tcg".to_string(),
-                    "-cpu".to_string(),
-                    "max".to_string(),
-                ]);
-            }
         }
+        // Windows hosts use Hyper-V (as Multipass does); QEMU is not offered there.
 
         args
     }
@@ -427,6 +366,10 @@ impl QemuDriver {
 impl super::VirtualMachineDriver for QemuDriver {
     fn driver_name(&self) -> &str {
         "qemu"
+    }
+
+    fn failure_details(&self, rec: &InstanceRecord) -> String {
+        format!("QEMU exited: {}", read_qemu_log_tail(&rec.instance_dir))
     }
 
     async fn create_overlay_disk(
@@ -567,7 +510,8 @@ impl super::VirtualMachineDriver for QemuDriver {
         self.send_qmp_command(rec.qmp_port, "cont").await
     }
 
-    async fn take_disk_snapshot(&self, disk_path: &Path, snapshot_name: &str) -> Result<()> {
+    async fn take_disk_snapshot(&self, rec: &InstanceRecord, snapshot_name: &str) -> Result<()> {
+        let disk_path = &rec.disk_path;
         for _ in 1..=timeouts::DISK_SNAPSHOT_MAX_ATTEMPTS {
             let status = Command::new(&self.qemu_img_bin)
                 .args([
@@ -586,7 +530,8 @@ impl super::VirtualMachineDriver for QemuDriver {
         bail!("qemu-img snapshot -c failed for {:?}", disk_path);
     }
 
-    async fn restore_disk_snapshot(&self, disk_path: &Path, snapshot_name: &str) -> Result<()> {
+    async fn restore_disk_snapshot(&self, rec: &InstanceRecord, snapshot_name: &str) -> Result<()> {
+        let disk_path = &rec.disk_path;
         let status = Command::new(&self.qemu_img_bin)
             .args([
                 "snapshot",
@@ -602,14 +547,9 @@ impl super::VirtualMachineDriver for QemuDriver {
         Ok(())
     }
 
-    async fn take_live_snapshot(
-        &self,
-        qmp_port: u16,
-        disk_path: &Path,
-        snapshot_name: &str,
-    ) -> Result<()> {
+    async fn take_live_snapshot(&self, rec: &InstanceRecord, snapshot_name: &str) -> Result<()> {
         match self
-            .send_hmp_command(qmp_port, &format!("savevm {}", snapshot_name))
+            .send_hmp_command(rec.qmp_port, &format!("savevm {}", snapshot_name))
             .await
         {
             Ok(_) => Ok(()),
@@ -618,18 +558,13 @@ impl super::VirtualMachineDriver for QemuDriver {
                     "QMP live snapshot failed ({:?}), falling back to offline disk snapshot",
                     e
                 );
-                self.take_disk_snapshot(disk_path, snapshot_name).await
+                self.take_disk_snapshot(rec, snapshot_name).await
             }
         }
     }
 
-    async fn restore_live_snapshot(
-        &self,
-        qmp_port: u16,
-        _disk_path: &Path,
-        snapshot_name: &str,
-    ) -> Result<()> {
-        self.send_hmp_command(qmp_port, &format!("loadvm {}", snapshot_name))
+    async fn restore_live_snapshot(&self, rec: &InstanceRecord, snapshot_name: &str) -> Result<()> {
+        self.send_hmp_command(rec.qmp_port, &format!("loadvm {}", snapshot_name))
             .await?;
         Ok(())
     }

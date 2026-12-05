@@ -6,11 +6,15 @@ This document outlines the multi-platform operating system matrix, native hyperv
 
 ## 1. Platform Support Matrix
 
-| Operating System | Architecture | Virtualization Backend | Acceleration Flag | Guest Architecture |
-| :--- | :--- | :--- | :--- | :--- |
-| **Linux** (Ubuntu, RHEL, AL2023, Debian, Fedora, Arch) | `x86_64`, `aarch64` | **KVM** (`/dev/kvm`) | `-enable-kvm -cpu host` | x86_64 / aarch64 native |
-| **macOS** (Sequoia, Sonoma, Ventura) | Apple Silicon (`aarch64`), Intel (`x86_64`) | **Hypervisor.framework (HVF)** | `-accel hvf -cpu host` | aarch64 (M-series) / x86_64 |
-| **Windows** (10 / 11 64-bit) | `x86_64` | **WHPX** / **Hyper-V** | `-accel whpx` / Native Hyper-V | x86_64 native |
+Drivers follow Multipass: QEMU on Linux and macOS, Hyper-V on Windows. `local.driver` names the driver used for new instances; each instance keeps the driver it was created with.
+
+| Operating System | Architecture | Driver (`local.driver`) | Acceleration | Image | Guest network |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Linux** (Ubuntu, RHEL, AL2023, Debian, Fedora, Arch) | `x86_64`, `aarch64` | `qemu` | KVM (`-enable-kvm -cpu host`) | KVM `qcow2` | User-mode NAT, SSH via `127.0.0.1:<port>` |
+| **macOS** (Sequoia, Sonoma, Ventura) | Apple Silicon (`aarch64`), Intel (`x86_64`) | `qemu` | HVF (`-accel hvf -cpu host`) | KVM `qcow2` | User-mode NAT, SSH via `127.0.0.1:<port>` |
+| **Windows** (10 / 11 Pro, Enterprise, Education) | `x86_64` | `hyperv` | Hyper-V (Generation 2 VM) | AL2023 Hyper-V `vhdx` | Hyper-V Default Switch, SSH to the guest's IP on port 22 |
+
+On Windows, the Hyper-V driver supports Amazon Linux 2023 (x86_64) images; other catalog images (Ubuntu, Debian, Rocky, Fedora, AL2, AL2023 minimal) have no Hyper-V build there and are refused. QEMU is not offered on Windows; instances created by earlier releases with `qemu` must be deleted and launched again.
 
 ---
 
@@ -23,7 +27,7 @@ InhausLab ec2pass defaults to strict pre-flight checks in `crates/ec2ps-core/src
 │                    ec2pass Pre-flight Check                 │
 │  - Linux:   Validates /dev/kvm accessibility                │
 │  - macOS:   Validates HVF (sysctl kern.hv_support == 1)    │
-│  - Windows: Validates WHPX / Hyper-V service status         │
+│  - Windows: Validates Hyper-V and Hyper-V Administrators    │
 └──────────────────────────────┬──────────────────────────────┘
                                │
                 Is acceleration available?
@@ -37,7 +41,7 @@ InhausLab ec2pass defaults to strict pre-flight checks in `crates/ec2ps-core/src
                                     - BIOS virtualization guide
 ```
 
-### 2.1 Optional Unaccelerated Fallback (`EC2PASS_ALLOW_UNACCELERATED=1`)
+### 2.1 Optional Unaccelerated Fallback (`EC2PASS_ALLOW_UNACCELERATED=1`, Linux/macOS)
 In specialized scenarios such as nested cloud environments, Docker containers, or CI/CD test appliances where `/dev/kvm` cannot be exposed, setting `EC2PASS_ALLOW_UNACCELERATED=1` allows `ec2pass` to boot VMs using QEMU's TCG (Tiny Code Generator) software CPU emulator (`-accel tcg -cpu max`).
 
 ### 2.2 QMP Reconnect Resilience
@@ -77,14 +81,27 @@ sysctl -n kern.hv_support
 brew install qemu
 ```
 
-### 3.3 Windows (Hyper-V / WHPX)
-Enable Windows Hypervisor Platform and Hyper-V:
+### 3.3 Windows (Hyper-V)
+Enable Hyper-V and let your account manage it. The daemon runs as your user, not elevated, so the account must belong to "Hyper-V Administrators" (SID `S-1-5-32-578`, a localized name on non-English Windows):
 
 ```powershell
 # Run in an elevated administrator PowerShell:
-Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All
 Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All
+Add-LocalGroupMember -SID S-1-5-32-578 -Member "$env:USERDOMAIN\$env:USERNAME"
+# Restart Windows (feature) or sign out and back in (group), then as your normal user:
+Get-VMHost
 ```
+
+`packaging/windows/install.ps1`, run as Administrator, adds the installing user to the group.
+
+Hyper-V instances:
+- are Generation 2 VMs named `ec2pass-<instance>`, Secure Boot off, with their configuration under the instance directory;
+- join the "Default Switch"; `launch --network <switch>` adds a NIC on another Hyper-V switch (`ec2pass networks` lists them);
+- are reached over SSH at the address the guest reports through Hyper-V (or the host ARP table), port 22;
+- write their serial console (COM1, named pipe `\\.\pipe\ec2pass-<instance>-com1`) to `console.log`;
+- are suspended with `Save-VM` and snapshotted with standard Hyper-V checkpoints;
+- are removed from Hyper-V on `delete --purge` / `purge`;
+- sync `mount` directories by copying over SSH (there is no 9p on Hyper-V).
 
 ---
 
@@ -107,4 +124,4 @@ All 26 subcommands and 38 parameter/format permutations have been comprehensivel
 | :--- | :--- | :--- | :--- | :--- |
 | **macOS Darwin** | `x86_64` (Intel) / Apple Silicon | QEMU Hypervisor.framework (`HVF`) | `tests/comprehensive_matrix_test.sh` | [test_results_macos.md](packaging/test_results_macos.md) |
 | **Linux (Amazon Linux 2023.9)** | `x86_64` (Kernel 6.1) | QEMU KVM / TCG | `tests/comprehensive_matrix_test.sh` | [test_results_linux_al2023.md](packaging/test_results_linux_al2023.md) |
-| **Windows 11 Enterprise** | `x86_64` | Hyper-V / WHPX | `tests/comprehensive_matrix_test.ps1` | [test_results_windows.md](packaging/test_results_windows.md) |
+| **Windows 11 Enterprise** | `x86_64` | Hyper-V | `tests/comprehensive_matrix_test.ps1` | [test_results_windows.md](packaging/test_results_windows.md) |

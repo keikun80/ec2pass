@@ -2,9 +2,9 @@
 //!
 //! Listens for length-delimited JSON-RPC / streaming frames over TCP (`127.0.0.1:50051` by default)
 //! and orchestrates the full Amazon Linux 2023 VM lifecycle:
-//! - ImageVault CDN resolution, caching, and CoW QCOW2 overlay creation
+//! - ImageVault CDN resolution, caching, and copy-on-write instance disks
 //! - Pure-Rust `cidata` ISO9660 (`seed.iso`) cloud-init injection
-//! - QEMU / QMP process orchestration
+//! - VM orchestration through the host's driver (QEMU on Linux/macOS, Hyper-V on Windows)
 //! - SSH command execution, file transfer, live host-to-guest directory mounts, snapshots, and clones.
 
 mod debuglog;
@@ -18,7 +18,7 @@ use ec2ps_core::default_data_dir;
 use ec2ps_core::defaults::{timeouts, DEFAULT_SSH_USER, LOOPBACK};
 use ec2ps_core::driver::VirtualMachineDriver;
 use ec2ps_core::petname::generate_petname;
-use ec2ps_core::ssh::{copy_dir_recursive, SshManager};
+use ec2ps_core::ssh::{SshManager, SshTarget};
 use ec2ps_core::state::{InstanceRecord, StateStore};
 use ec2ps_protocol::{
     CommandAlias, InstanceDetails, InstanceState, MountSpec, NetworkInterfaceInfo, RpcRequest,
@@ -46,50 +46,97 @@ struct DaemonArgs {
     data_dir: Option<PathBuf>,
 }
 
+type Driver = Arc<dyn VirtualMachineDriver>;
+
 struct DaemonContext {
     data_dir: PathBuf,
     store: Mutex<StateStore>,
     vault: ImageVault,
     ssh: SshManager,
-    driver: Box<dyn VirtualMachineDriver>,
+    /// Drivers created so far, by name. Each instance runs on the driver recorded for it.
+    drivers: std::sync::Mutex<HashMap<String, Driver>>,
     shutdown_cancellers: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
     auth_token: String,
 }
 
-#[cfg(unix)]
-fn is_process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
+impl DaemonContext {
+    /// The driver named `name`, created on first use.
+    fn driver(&self, name: &str) -> Result<Driver> {
+        let mut drivers = self.drivers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = drivers.get(name) {
+            return Ok(Arc::clone(d));
+        }
+        let driver: Driver = Arc::from(ec2ps_core::driver::create_driver(name)?);
+        drivers.insert(name.to_string(), Arc::clone(&driver));
+        Ok(driver)
     }
-    unsafe {
-        let res = libc::kill(pid as i32, 0);
-        res == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+
+    /// The driver that runs `rec`.
+    fn driver_for(&self, rec: &InstanceRecord) -> Result<Driver> {
+        self.driver(&rec.driver).with_context(|| {
+            format!(
+                "Instance '{}' was created with the '{}' driver, which is not available on this host",
+                rec.details.name, rec.driver
+            )
+        })
     }
 }
 
-#[cfg(windows)]
-fn is_process_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: plain Win32 calls; the handle is closed before returning.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            // The process exists but belongs to another security context.
-            return GetLastError() == ERROR_ACCESS_DENIED;
+fn ssh_target(rec: &InstanceRecord) -> SshTarget {
+    SshTarget::from_details(&rec.details)
+}
+
+/// Updates the record with where the guest's sshd is reachable. Drivers that bridge the guest
+/// learn its address only after it boots and may get a new one after every start, so this
+/// polls until the address is known or `wait` elapses. Returns whether it is known.
+async fn refresh_ssh_endpoint(
+    driver: &dyn VirtualMachineDriver,
+    rec: &mut InstanceRecord,
+    wait: std::time::Duration,
+) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some((host, port)) = driver.ssh_endpoint(rec).await {
+            if !driver.uses_port_forwarding() {
+                rec.details.ipv4 = vec![host.clone()];
+            }
+            rec.details.ssh_host = host;
+            rec.details.ssh_port = port;
+            return true;
         }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(handle, &mut code) != 0;
-        CloseHandle(handle);
-        ok && code == STILL_ACTIVE as u32
+        if start.elapsed() >= wait {
+            return false;
+        }
+        tokio::time::sleep(timeouts::SSH_READY_POLL).await;
     }
+}
+
+/// Starts (or resumes) a VM, then waits for its address and for SSH.
+async fn boot_and_wait(
+    ctx: &DaemonContext,
+    driver: &dyn VirtualMachineDriver,
+    rec: &mut InstanceRecord,
+    resume: bool,
+    ready_secs: u64,
+) -> Result<()> {
+    if resume {
+        driver.resume_vm(rec).await?;
+    } else {
+        rec.pid = Some(driver.start_vm(rec).await?);
+    }
+    let wait = std::time::Duration::from_secs(ready_secs);
+    if refresh_ssh_endpoint(driver, rec, wait).await {
+        let _ = ctx
+            .ssh
+            .wait_until_ready(
+                &rec.details.name,
+                &rec.instance_dir,
+                &ssh_target(rec),
+                ready_secs,
+            )
+            .await;
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -119,22 +166,12 @@ async fn main() -> Result<()> {
     let data_dir = std::path::absolute(&data_dir)
         .with_context(|| format!("Failed to resolve data dir {:?}", data_dir))?;
 
-    let mut store = StateStore::load_or_create(&data_dir)?;
-    for rec in store.data.instances.values_mut() {
-        if rec.details.state == InstanceState::Running {
-            let is_alive = rec.pid.is_some_and(is_process_alive);
-            if !is_alive {
-                rec.details.state = InstanceState::Stopped;
-                rec.pid = None;
-            }
-        }
-    }
-    let _ = store.save();
+    let store = StateStore::load_or_create(&data_dir)?;
     let vault = ImageVault::new(data_dir.join("cache").join("images"))?;
     let ssh = SshManager::new(data_dir.join("ssh-keys"))?;
-    let preferred_driver = store.data.settings.get("local.driver").map(|s| s.as_str());
-    let driver = match ec2ps_core::driver::create_default_driver(preferred_driver) {
-        Ok(d) => d,
+    let active_driver = store.active_driver_name();
+    let driver: Driver = match ec2ps_core::driver::create_driver(&active_driver) {
+        Ok(d) => Arc::from(d),
         Err(e) => {
             eprintln!("{}", e);
             tracing::error!("Mandatory hypervisor requirement not satisfied: {}", e);
@@ -163,10 +200,29 @@ async fn main() -> Result<()> {
         store: Mutex::new(store),
         vault,
         ssh,
-        driver,
+        drivers: std::sync::Mutex::new(HashMap::from([(active_driver, driver)])),
         shutdown_cancellers: Mutex::new(HashMap::new()),
         auth_token,
     });
+
+    // Instances recorded as running whose VM is gone (host reboot, crash) are stopped.
+    {
+        let mut store = ctx.store.lock().await;
+        for rec in store.data.instances.values_mut() {
+            if rec.details.state != InstanceState::Running {
+                continue;
+            }
+            let alive = match ctx.driver_for(rec) {
+                Ok(d) => d.is_running(rec).await,
+                Err(_) => false,
+            };
+            if !alive {
+                rec.details.state = InstanceState::Stopped;
+                rec.pid = None;
+            }
+        }
+        let _ = store.save();
+    }
 
     if bind_addr.starts_with(r"\\.\pipe\") || bind_addr.starts_with("npipe:") {
         #[cfg(windows)]
@@ -436,7 +492,7 @@ where
         RpcRequest::Version => Ok(RpcResponse::Version {
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
-            driver: ctx.driver.driver_name().to_string(),
+            driver: ctx.store.lock().await.active_driver_name(),
             default_image: "Amazon Linux 2023.6 LTS (al2023)".to_string(),
         }),
 
@@ -495,7 +551,11 @@ where
                 validate_cloud_init_yaml(yaml)?;
             }
 
-            // 1. Determine instance name
+            // 1. Determine instance name and the driver that will run it
+            let driver = {
+                let name = ctx.store.lock().await.active_driver_name();
+                ctx.driver(&name)?
+            };
             let instance_name = {
                 let store = ctx.store.lock().await;
                 let existing: Vec<String> = store.data.instances.keys().cloned().collect();
@@ -520,6 +580,10 @@ where
             let catalog_entry = ctx
                 .vault
                 .resolve_image_with_version(image.as_deref(), image_version.as_deref())
+                .await?;
+            let catalog_entry = ctx
+                .vault
+                .adapt_for_format(catalog_entry, driver.image_format())
                 .await?;
             send_progress(
                 writer,
@@ -559,20 +623,20 @@ where
                 }
             };
 
-            // 3. Prepare instance directory, CoW qcow2 overlay disk, and pure-Rust seed.iso (cidata)
+            // 3. Prepare instance directory, copy-on-write disk, and pure-Rust seed.iso (cidata)
             let instance_dir = ctx.data_dir.join("instances").join(&instance_name);
             std::fs::create_dir_all(&instance_dir)?;
-            let disk_path = instance_dir.join("al2023-root.qcow2");
+            let disk_path = instance_dir.join(driver.disk_file_name());
             let seed_iso_path = instance_dir.join("seed.iso");
 
             send_progress(
                 writer,
                 "Preparing",
-                &format!("Creating QCOW2 overlay disk for {}...", instance_name),
+                &format!("Creating instance disk for {}...", instance_name),
                 Some(45),
             )
             .await?;
-            ctx.driver
+            driver
                 .create_overlay_disk(&base_image_path, &disk_path, disk_bytes)
                 .await?;
 
@@ -600,13 +664,18 @@ where
                 },
             )?;
 
-            // 4. Allocate ports, IP, MAC, and build InstanceRecord
-            let (ssh_port, qmp_port, guest_ip, mac_addr) = {
+            // 4. Allocate ports, IP, MAC, and build InstanceRecord. A bridged guest (Hyper-V)
+            // gets its address from DHCP; it is filled in once the guest reports it.
+            let (ssh_host, ssh_port, qmp_port, ipv4, mac_addr) = {
                 let mut store = ctx.store.lock().await;
-                let (s, q) = store.allocate_ports()?;
-                let ip = store.allocate_guest_ip();
                 let mac = store.allocate_mac();
-                (s, q, ip, mac)
+                if driver.uses_port_forwarding() {
+                    let (s, q) = store.allocate_ports()?;
+                    let ip = store.allocate_guest_ip();
+                    (LOOPBACK.to_string(), s, q, vec![ip], mac)
+                } else {
+                    (String::new(), 22, 0, Vec::new(), mac)
+                }
             };
 
             let mut mount_map = BTreeMap::new();
@@ -626,7 +695,7 @@ where
             let details = InstanceDetails {
                 name: instance_name.clone(),
                 state: InstanceState::Starting,
-                ipv4: vec![guest_ip],
+                ipv4,
                 release: catalog_entry.release.clone(),
                 image_hash: catalog_entry.sha256.clone(),
                 image_release: catalog_entry.version.clone(),
@@ -637,6 +706,7 @@ where
                 disk_usage_bytes: std::fs::metadata(&disk_path).map(|m| m.len()).unwrap_or(0),
                 disk_total_bytes: disk_bytes,
                 mounts: mount_map.clone(),
+                ssh_host,
                 ssh_port,
                 ssh_user: DEFAULT_SSH_USER.to_string(),
                 ssh_key_path: ctx.ssh.private_key_path().to_string_lossy().to_string(),
@@ -656,9 +726,10 @@ where
                 cloud_init_yaml,
                 networks,
                 trace,
+                driver: driver.driver_name().to_string(),
             };
 
-            // 5. Boot VM with QEMU Driver
+            // 5. Boot the VM
             send_progress(
                 writer,
                 "Launching",
@@ -666,7 +737,7 @@ where
                 Some(80),
             )
             .await?;
-            let pid = ctx.driver.start_vm(&record).await?;
+            let pid = driver.start_vm(&record).await?;
             record.pid = Some(pid);
 
             send_progress(
@@ -685,23 +756,21 @@ where
             let mut is_ready = false;
             let mut console = debuglog::ConsoleTail::new(instance_dir.join("console.log"));
             let mut guest_log = debuglog::GuestLogTail::default();
+            let mut ssh_seen = false;
 
             while start_wait.elapsed() < std::time::Duration::from_secs(timeout_secs) {
                 let elapsed = start_wait.elapsed().as_secs();
                 let pct = (85 + (elapsed as f64 / timeout_secs as f64 * 14.0) as u8).min(99);
 
-                // Stop waiting as soon as the hypervisor process dies (crash, bad option).
-                if pid != 0 && !is_process_alive(pid) {
+                // Stop waiting as soon as the VM dies (crash, bad option).
+                if !driver.is_running(&record).await {
                     record.details.state = InstanceState::Stopped;
                     record.pid = None;
+                    let details = driver.failure_details(&record);
                     let mut store = ctx.store.lock().await;
                     store.data.instances.insert(instance_name.clone(), record);
                     store.save()?;
-                    bail!(
-                        "QEMU for '{}' exited while booting: {}",
-                        instance_name,
-                        ec2ps_core::hypervisor::qemu_common::read_qemu_log_tail(&instance_dir)
-                    );
+                    bail!("'{}' stopped while booting. {}", instance_name, details);
                 }
 
                 if watch {
@@ -710,18 +779,30 @@ where
                     }
                 }
 
-                // 1. Check if SSH TCP port is open
-                let addr = format!("{}:{}", LOOPBACK, ssh_port);
-                let tcp_ok = matches!(
-                    tokio::time::timeout(
-                        timeouts::SSH_TCP_PROBE,
-                        tokio::net::TcpStream::connect(&addr),
+                // 1. Find the guest's sshd and check that its TCP port is open
+                let tcp_ok = if refresh_ssh_endpoint(
+                    driver.as_ref(),
+                    &mut record,
+                    std::time::Duration::ZERO,
+                )
+                .await
+                {
+                    let addr = format!("{}:{}", record.details.ssh_host, record.details.ssh_port);
+                    matches!(
+                        tokio::time::timeout(
+                            timeouts::SSH_TCP_PROBE,
+                            tokio::net::TcpStream::connect(&addr),
+                        )
+                        .await,
+                        Ok(Ok(_))
                     )
-                    .await,
-                    Ok(Ok(_))
-                );
+                } else {
+                    false
+                };
+                let target = ssh_target(&record);
 
                 if tcp_ok {
+                    ssh_seen = true;
                     send_progress(
                         writer,
                         "Waiting",
@@ -735,13 +816,7 @@ where
 
                     if watch {
                         for line in guest_log
-                            .poll(
-                                &ctx.ssh,
-                                &instance_name,
-                                &instance_dir,
-                                ssh_port,
-                                &record.details.ssh_user,
-                            )
+                            .poll(&ctx.ssh, &instance_name, &instance_dir, &target)
                             .await
                         {
                             send_log(writer, &format!("cloud-init | {}", line)).await?;
@@ -753,8 +828,7 @@ where
                         .exec_command(
                             &instance_name,
                             &instance_dir,
-                            ssh_port,
-                            &record.details.ssh_user,
+                            &target,
                             // Non-blocking so the console can be streamed while cloud-init runs.
                             &["cloud-init status 2>&1 || true".to_string()],
                             None,
@@ -789,31 +863,40 @@ where
             }
 
             if !is_ready {
-                let _ = ctx.driver.stop_vm(&record, true).await;
+                let _ = driver.stop_vm(&record, true).await;
                 record.details.state = InstanceState::Stopped;
+                let reason = if ssh_seen {
+                    format!(
+                        "SSH at {}:{} answered, but cloud-init did not finish",
+                        record.details.ssh_host, record.details.ssh_port
+                    )
+                } else if record.details.ssh_host.is_empty() {
+                    "the guest never reported a network address".to_string()
+                } else {
+                    format!(
+                        "SSH at {}:{} did not respond",
+                        record.details.ssh_host, record.details.ssh_port
+                    )
+                };
                 let mut store = ctx.store.lock().await;
                 store.data.instances.insert(instance_name.clone(), record);
                 store.save()?;
                 bail!(
-                    "Timed out waiting for instance '{}' to initialize (SSH port {} did not respond after {}s).",
+                    "Timed out waiting for instance '{}' to initialize: {} within {}s. See {} for the boot log.",
                     instance_name,
-                    ssh_port,
-                    timeout_secs
+                    reason,
+                    timeout_secs,
+                    instance_dir.join("console.log").display()
                 );
             }
 
+            let target = ssh_target(&record);
             if watch {
                 for line in console.read_new_lines() {
                     send_log(writer, &format!("console    | {}", line)).await?;
                 }
                 for line in guest_log
-                    .poll(
-                        &ctx.ssh,
-                        &instance_name,
-                        &instance_dir,
-                        ssh_port,
-                        &record.details.ssh_user,
-                    )
+                    .poll(&ctx.ssh, &instance_name, &instance_dir, &target)
                     .await
                 {
                     send_log(writer, &format!("cloud-init | {}", line)).await?;
@@ -827,14 +910,7 @@ where
                 let tag = format!("ec2ps_mount_{}", idx);
                 let _ = ctx
                     .ssh
-                    .sync_mount(
-                        &instance_dir,
-                        ssh_port,
-                        &record.details.ssh_user,
-                        &m.source_path,
-                        tgt,
-                        Some(&tag),
-                    )
+                    .sync_mount(&instance_dir, &target, &m.source_path, tgt, Some(&tag))
                     .await;
             }
 
@@ -896,32 +972,12 @@ where
                         name
                     );
                 }
-                let is_alive = rec.pid.is_some_and(is_process_alive);
+                let driver = ctx.driver_for(rec)?;
+                let is_alive = driver.is_running(rec).await;
                 if rec.details.state == InstanceState::Suspended {
-                    ctx.driver.resume_vm(rec).await?;
-                    let _ = ctx
-                        .ssh
-                        .wait_until_ready(
-                            &name,
-                            &rec.instance_dir,
-                            rec.details.ssh_port,
-                            &rec.details.ssh_user,
-                            15,
-                        )
-                        .await;
+                    boot_and_wait(ctx, driver.as_ref(), rec, true, 15).await?;
                 } else if rec.details.state != InstanceState::Running || !is_alive {
-                    let pid = ctx.driver.start_vm(rec).await?;
-                    rec.pid = Some(pid);
-                    let _ = ctx
-                        .ssh
-                        .wait_until_ready(
-                            &name,
-                            &rec.instance_dir,
-                            rec.details.ssh_port,
-                            &rec.details.ssh_user,
-                            60,
-                        )
-                        .await;
+                    boot_and_wait(ctx, driver.as_ref(), rec, false, 60).await?;
 
                     // Automatically grow partition and filesystem if disk was resized while stopped
                     let grow_cmd = vec![
@@ -930,29 +986,16 @@ where
                     ];
                     let _ = ctx
                         .ssh
-                        .exec_command(
-                            &name,
-                            &rec.instance_dir,
-                            rec.details.ssh_port,
-                            &rec.details.ssh_user,
-                            &grow_cmd,
-                            None,
-                        )
+                        .exec_command(&name, &rec.instance_dir, &ssh_target(rec), &grow_cmd, None)
                         .await;
                 }
                 rec.details.state = InstanceState::Running;
+                let target = ssh_target(rec);
                 for (idx, (tgt, m)) in rec.details.mounts.iter().enumerate() {
                     let tag = format!("ec2ps_mount_{}", idx);
                     let _ = ctx
                         .ssh
-                        .sync_mount(
-                            &rec.instance_dir,
-                            rec.details.ssh_port,
-                            &rec.details.ssh_user,
-                            &m.source_path,
-                            tgt,
-                            Some(&tag),
-                        )
+                        .sync_mount(&rec.instance_dir, &target, &m.source_path, tgt, Some(&tag))
                         .await;
                 }
                 started.push(rec.details.clone());
@@ -1008,7 +1051,9 @@ where
                                     if let Some(instance_rec) = st.data.instances.get_mut(&name_bg) {
                                         if instance_rec.details.state == InstanceState::DelayedShutdown {
                                             tracing::info!("Delayed shutdown timer fired for '{}'. Stopping VM...", name_bg);
-                                            let _ = ctx_bg.driver.stop_vm(instance_rec, force).await;
+                                            if let Ok(driver) = ctx_bg.driver_for(instance_rec) {
+                                                let _ = driver.stop_vm(instance_rec, force).await;
+                                            }
                                             instance_rec.details.state = InstanceState::Stopped;
                                             instance_rec.pid = None;
                                             let _ = st.save();
@@ -1021,12 +1066,12 @@ where
                             }
                         });
                     } else {
-                        ctx.driver.stop_vm(rec, force).await?;
+                        ctx.driver_for(rec)?.stop_vm(rec, force).await?;
                         rec.details.state = InstanceState::Stopped;
                         rec.pid = None;
                     }
                 } else {
-                    ctx.driver.stop_vm(rec, force).await?;
+                    ctx.driver_for(rec)?.stop_vm(rec, force).await?;
                     rec.details.state = InstanceState::Stopped;
                     rec.pid = None;
                 }
@@ -1050,19 +1095,9 @@ where
                 if rec.details.state != InstanceState::Running {
                     bail!("Instance '{}' is not running", name);
                 }
-                ctx.driver.stop_vm(rec, false).await?;
-                let pid = ctx.driver.start_vm(rec).await?;
-                rec.pid = Some(pid);
-                let _ = ctx
-                    .ssh
-                    .wait_until_ready(
-                        &name,
-                        &rec.instance_dir,
-                        rec.details.ssh_port,
-                        &rec.details.ssh_user,
-                        60,
-                    )
-                    .await;
+                let driver = ctx.driver_for(rec)?;
+                driver.stop_vm(rec, false).await?;
+                boot_and_wait(ctx, driver.as_ref(), rec, false, 60).await?;
                 rec.details.state = InstanceState::Running;
                 restarted.push(rec.details.clone());
             }
@@ -1082,7 +1117,7 @@ where
                     .get_mut(&name)
                     .with_context(|| format!("Instance '{}' does not exist", name))?;
                 if rec.details.state == InstanceState::Running {
-                    ctx.driver.suspend_vm(rec).await?;
+                    ctx.driver_for(rec)?.suspend_vm(rec).await?;
                     rec.details.state = InstanceState::Suspended;
                 }
                 suspended.push(rec.details.clone());
@@ -1100,7 +1135,9 @@ where
                     if rec.details.state == InstanceState::Running
                         || rec.details.state == InstanceState::Suspended
                     {
-                        let _ = ctx.driver.stop_vm(rec, true).await;
+                        if let Ok(driver) = ctx.driver_for(rec) {
+                            let _ = driver.stop_vm(rec, true).await;
+                        }
                     }
                     rec.details.state = InstanceState::Deleted;
                     rec.pid = None;
@@ -1109,7 +1146,7 @@ where
                 }
                 if purge {
                     if let Some(removed) = store.data.instances.remove(&name) {
-                        let _ = std::fs::remove_dir_all(&removed.instance_dir);
+                        purge_instance(ctx, &removed).await;
                     }
                 }
             }
@@ -1149,7 +1186,7 @@ where
 
             for name in deleted_names {
                 if let Some(removed) = store.data.instances.remove(&name) {
-                    let _ = std::fs::remove_dir_all(&removed.instance_dir);
+                    purge_instance(ctx, &removed).await;
                 }
             }
             store.save()?;
@@ -1232,14 +1269,14 @@ where
                         dir.display()
                     )));
                 }
+                let target = ssh_target(&rec);
                 if cloud_init {
                     let (status, _, _) = ctx
                         .ssh
                         .exec_command(
                             &rec.details.name,
                             &rec.instance_dir,
-                            rec.details.ssh_port,
-                            &rec.details.ssh_user,
+                            &target,
                             &["cloud-init status --long 2>&1".to_string()],
                             None,
                         )
@@ -1251,13 +1288,7 @@ where
                     let mut guest_log = debuglog::GuestLogTail::default();
                     loop {
                         let lines = guest_log
-                            .poll(
-                                &ctx.ssh,
-                                &rec.details.name,
-                                &rec.instance_dir,
-                                rec.details.ssh_port,
-                                &rec.details.ssh_user,
-                            )
+                            .poll(&ctx.ssh, &rec.details.name, &rec.instance_dir, &target)
                             .await;
                         let mut sent = Ok(());
                         for line in &lines {
@@ -1285,14 +1316,7 @@ where
                 );
                 let (stdout, _stderr, _code) = ctx
                     .ssh
-                    .exec_command(
-                        &rec.details.name,
-                        &rec.instance_dir,
-                        rec.details.ssh_port,
-                        &rec.details.ssh_user,
-                        &[cmd],
-                        None,
-                    )
+                    .exec_command(&rec.details.name, &rec.instance_dir, &target, &[cmd], None)
                     .await?;
                 for line in stdout.lines() {
                     send_log(writer, line).await?;
@@ -1344,19 +1368,14 @@ where
             command,
             working_dir,
         } => {
-            let (instance_dir, ssh_port, ssh_user, state) = {
+            let (instance_dir, target, state) = {
                 let store = ctx.store.lock().await;
                 let rec = store
                     .data
                     .instances
                     .get(&name)
                     .with_context(|| format!("Instance '{}' does not exist", name))?;
-                (
-                    rec.instance_dir.clone(),
-                    rec.details.ssh_port,
-                    rec.details.ssh_user.clone(),
-                    rec.details.state,
-                )
+                (rec.instance_dir.clone(), ssh_target(rec), rec.details.state)
             };
 
             if state != InstanceState::Running {
@@ -1372,8 +1391,7 @@ where
                 .exec_command(
                     &name,
                     &instance_dir,
-                    ssh_port,
-                    &ssh_user,
+                    &target,
                     &command,
                     working_dir.as_deref(),
                 )
@@ -1408,7 +1426,7 @@ where
 
             Ok(RpcResponse::ShellConnection {
                 instance: rec.details.clone(),
-                ssh_host: LOOPBACK.to_string(),
+                ssh_host: rec.details.ssh_host.clone(),
                 ssh_port: rec.details.ssh_port,
                 ssh_user: rec.details.ssh_user.clone(),
                 ssh_key_path: rec.details.ssh_key_path.clone(),
@@ -1433,7 +1451,7 @@ where
                 .trim_start_matches(r"\\?\")
                 .to_string();
 
-            let (is_running, instance_dir, ssh_port, ssh_user, tag) = {
+            let (is_running, instance_dir, target, tag) = {
                 let mut store = ctx.store.lock().await;
                 if !store.data.instances.contains_key(&instance) {
                     bail!("No such instance: '{}'", instance);
@@ -1452,22 +1470,14 @@ where
                 (
                     rec.details.state == InstanceState::Running,
                     rec.instance_dir.clone(),
-                    rec.details.ssh_port,
-                    rec.details.ssh_user.clone(),
+                    ssh_target(rec),
                     format!("ec2ps_mount_{}", mount_idx),
                 )
             };
 
             if is_running {
                 ctx.ssh
-                    .sync_mount(
-                        &instance_dir,
-                        ssh_port,
-                        &ssh_user,
-                        &abs_src,
-                        &target_path,
-                        Some(&tag),
-                    )
+                    .sync_mount(&instance_dir, &target, &abs_src, &target_path, Some(&tag))
                     .await?;
             }
             Ok(RpcResponse::OkMessage("Mounted".to_string()))
@@ -1477,7 +1487,7 @@ where
             instance,
             target_path,
         } => {
-            let (is_running, instance_dir, ssh_port, ssh_user, targets_to_clean) = {
+            let (is_running, instance_dir, ssh, targets_to_clean) = {
                 let store = ctx.store.lock().await;
                 let rec = store
                     .data
@@ -1492,8 +1502,7 @@ where
                 (
                     is_running,
                     rec.instance_dir.clone(),
-                    rec.details.ssh_port,
-                    rec.details.ssh_user.clone(),
+                    ssh_target(rec),
                     targets,
                 )
             };
@@ -1511,14 +1520,7 @@ where
                     ];
                     let _ = ctx
                         .ssh
-                        .exec_command(
-                            &instance,
-                            &instance_dir,
-                            ssh_port,
-                            &ssh_user,
-                            &unmount_cmd,
-                            None,
-                        )
+                        .exec_command(&instance, &instance_dir, &ssh, &unmount_cmd, None)
                         .await;
                 }
             }
@@ -1542,7 +1544,7 @@ where
                 match (src_endpoint, dst_endpoint) {
                     (Some((src_inst, src_path)), Some((dst_inst, dst_path))) => {
                         // Instance-to-Instance transfer via temporary host staging
-                        let (src_dir, src_port, src_user, dst_dir, dst_port, dst_user) = {
+                        let (src_dir, src_target, dst_dir, dst_target) = {
                             let store = ctx.store.lock().await;
                             let s_rec = store.data.instances.get(src_inst).with_context(|| {
                                 format!("Source instance '{}' does not exist", src_inst)
@@ -1552,11 +1554,9 @@ where
                             })?;
                             (
                                 s_rec.instance_dir.clone(),
-                                s_rec.details.ssh_port,
-                                s_rec.details.ssh_user.clone(),
+                                ssh_target(s_rec),
                                 d_rec.instance_dir.clone(),
-                                d_rec.details.ssh_port,
-                                d_rec.details.ssh_user.clone(),
+                                ssh_target(d_rec),
                             )
                         };
 
@@ -1580,8 +1580,7 @@ where
                         ctx.ssh
                             .transfer_path(
                                 &src_dir,
-                                src_port,
-                                &src_user,
+                                &src_target,
                                 &src_spec,
                                 &host_tmp_file.to_string_lossy(),
                                 recursive,
@@ -1595,8 +1594,7 @@ where
                             .ssh
                             .transfer_path(
                                 &dst_dir,
-                                dst_port,
-                                &dst_user,
+                                &dst_target,
                                 &host_tmp_file.to_string_lossy(),
                                 &dst_spec,
                                 recursive,
@@ -1609,36 +1607,28 @@ where
                     }
                     (Some((src_inst, _)), None) => {
                         // Guest-to-Host transfer
-                        let (dir, port, user) = {
+                        let (dir, target) = {
                             let store = ctx.store.lock().await;
                             let rec = store.data.instances.get(src_inst).with_context(|| {
                                 format!("Source instance '{}' does not exist", src_inst)
                             })?;
-                            (
-                                rec.instance_dir.clone(),
-                                rec.details.ssh_port,
-                                rec.details.ssh_user.clone(),
-                            )
+                            (rec.instance_dir.clone(), ssh_target(rec))
                         };
                         ctx.ssh
-                            .transfer_path(&dir, port, &user, src, &destination, recursive, parents)
+                            .transfer_path(&dir, &target, src, &destination, recursive, parents)
                             .await?;
                     }
                     (None, Some((dst_inst, _))) => {
                         // Host-to-Guest transfer
-                        let (dir, port, user) = {
+                        let (dir, target) = {
                             let store = ctx.store.lock().await;
                             let rec = store.data.instances.get(dst_inst).with_context(|| {
                                 format!("Destination instance '{}' does not exist", dst_inst)
                             })?;
-                            (
-                                rec.instance_dir.clone(),
-                                rec.details.ssh_port,
-                                rec.details.ssh_user.clone(),
-                            )
+                            (rec.instance_dir.clone(), ssh_target(rec))
                         };
                         ctx.ssh
-                            .transfer_path(&dir, port, &user, src, &destination, recursive, parents)
+                            .transfer_path(&dir, &target, src, &destination, recursive, parents)
                             .await?;
                     }
                     (None, None) => {
@@ -1655,27 +1645,26 @@ where
             comment,
         } => {
             let mut store = ctx.store.lock().await;
-            let (is_running, qmp_port, disk_path) = {
-                let rec = store
-                    .data
-                    .instances
-                    .get(&instance)
-                    .with_context(|| format!("No such instance: '{}'", instance))?;
-                (
-                    rec.details.state == InstanceState::Running,
-                    rec.qmp_port,
-                    rec.disk_path.clone(),
-                )
-            };
+            let rec = store
+                .data
+                .instances
+                .get(&instance)
+                .cloned()
+                .with_context(|| format!("No such instance: '{}'", instance))?;
+            let driver = ctx.driver_for(&rec)?;
             let snap = store.create_snapshot(&instance, snapshot_name, comment)?;
-            if is_running {
-                ctx.driver
-                    .take_live_snapshot(qmp_port, &disk_path, &snap.name)
-                    .await?;
+            let taken = if rec.details.state == InstanceState::Running {
+                driver.take_live_snapshot(&rec, &snap.name).await
             } else {
-                ctx.driver
-                    .take_disk_snapshot(&disk_path, &snap.name)
-                    .await?;
+                driver.take_disk_snapshot(&rec, &snap.name).await
+            };
+            if let Err(e) = taken {
+                // Keep the snapshot list in step with what the hypervisor actually holds.
+                if let Some(r) = store.data.instances.get_mut(&instance) {
+                    r.details.snapshots.retain(|s| s.name != snap.name);
+                }
+                store.save()?;
+                return Err(e);
             }
             Ok(RpcResponse::SnapshotCreated(snap))
         }
@@ -1685,63 +1674,51 @@ where
             snapshot_name,
             destructive,
         } => {
-            let (is_running, qmp_port, disk_path, rec_clone) = {
+            let mut rec = {
                 let store = ctx.store.lock().await;
-                let rec = store
+                store
                     .data
                     .instances
                     .get(&instance)
-                    .with_context(|| format!("No such instance: '{}'", instance))?;
-                (
-                    rec.details.state == InstanceState::Running,
-                    rec.qmp_port,
-                    rec.disk_path.clone(),
-                    rec.clone(),
-                )
+                    .cloned()
+                    .with_context(|| format!("No such instance: '{}'", instance))?
             };
+            let driver = ctx.driver_for(&rec)?;
             let snap = {
                 let mut store = ctx.store.lock().await;
                 store.restore_snapshot(&instance, &snapshot_name, destructive)?
             };
 
-            if is_running {
-                let live_res = ctx
-                    .driver
-                    .restore_live_snapshot(qmp_port, &disk_path, &snap.name)
-                    .await;
+            if rec.details.state == InstanceState::Running {
+                let live_res = driver.restore_live_snapshot(&rec, &snap.name).await;
                 if let Err(e) = live_res {
                     tracing::info!(
-                        "Live QMP restore unavailable ({:?}); cleanly restarting instance to apply disk snapshot...",
+                        "Live restore unavailable ({:?}); cleanly restarting instance to apply disk snapshot...",
                         e
                     );
-                    ctx.driver.stop_vm(&rec_clone, true).await?;
-                    ctx.driver
-                        .restore_disk_snapshot(&disk_path, &snap.name)
-                        .await?;
-                    let pid = ctx.driver.start_vm(&rec_clone).await?;
-                    {
-                        let mut store = ctx.store.lock().await;
-                        if let Some(r) = store.data.instances.get_mut(&instance) {
-                            r.pid = Some(pid);
-                            r.details.state = InstanceState::Running;
-                        }
-                        store.save()?;
-                    }
-                    let _ = ctx
-                        .ssh
-                        .wait_until_ready(
-                            &instance,
-                            &rec_clone.instance_dir,
-                            rec_clone.details.ssh_port,
-                            &rec_clone.details.ssh_user,
-                            60,
-                        )
-                        .await;
+                    driver.stop_vm(&rec, true).await?;
+                    driver.restore_disk_snapshot(&rec, &snap.name).await?;
+                    boot_and_wait(ctx, driver.as_ref(), &mut rec, false, 60).await?;
+                } else {
+                    // The guest may come back with a different address.
+                    let _ = refresh_ssh_endpoint(
+                        driver.as_ref(),
+                        &mut rec,
+                        std::time::Duration::from_secs(30),
+                    )
+                    .await;
                 }
+                let mut store = ctx.store.lock().await;
+                if let Some(r) = store.data.instances.get_mut(&instance) {
+                    r.pid = rec.pid;
+                    r.details.ssh_host = rec.details.ssh_host.clone();
+                    r.details.ssh_port = rec.details.ssh_port;
+                    r.details.ipv4 = rec.details.ipv4.clone();
+                    r.details.state = InstanceState::Running;
+                }
+                store.save()?;
             } else {
-                ctx.driver
-                    .restore_disk_snapshot(&disk_path, &snap.name)
-                    .await?;
+                driver.restore_disk_snapshot(&rec, &snap.name).await?;
             }
             Ok(RpcResponse::SnapshotCreated(snap))
         }
@@ -1772,29 +1749,37 @@ where
                 bail!("Destination instance '{}' already exists", dst_name);
             }
 
+            let driver = ctx.driver_for(&src_rec)?;
             let dst_dir = ctx.data_dir.join("instances").join(&dst_name);
-            copy_dir_recursive(&src_rec.instance_dir, &dst_dir)?;
+            std::fs::create_dir_all(&dst_dir)?;
+            let dst_disk = dst_dir.join(driver.disk_file_name());
+            if let Err(e) = driver.clone_disk(&src_rec, &dst_disk).await {
+                let _ = std::fs::remove_dir_all(&dst_dir);
+                return Err(e);
+            }
 
-            // Clean up stale runtime logs/sockets in clone
-            let _ = std::fs::remove_file(dst_dir.join("console.log"));
-            let _ = std::fs::remove_file(dst_dir.join("qmp.sock"));
-
-            let (ssh_port, qmp_port) = store.allocate_ports()?;
-            let guest_ip = store.allocate_guest_ip();
             let mac = store.allocate_mac();
-
             let mut dst_rec = src_rec.clone();
+            if driver.uses_port_forwarding() {
+                let (ssh_port, qmp_port) = store.allocate_ports()?;
+                dst_rec.details.ipv4 = vec![store.allocate_guest_ip()];
+                dst_rec.details.ssh_host = LOOPBACK.to_string();
+                dst_rec.details.ssh_port = ssh_port;
+                dst_rec.qmp_port = qmp_port;
+            } else {
+                dst_rec.details.ipv4 = Vec::new();
+                dst_rec.details.ssh_host = String::new();
+                dst_rec.details.ssh_port = 22;
+                dst_rec.qmp_port = 0;
+            }
             dst_rec.details.name = dst_name.clone();
             dst_rec.details.state = InstanceState::Stopped;
             dst_rec.pid = None;
-            dst_rec.details.ipv4 = vec![guest_ip];
-            dst_rec.details.ssh_port = ssh_port;
             dst_rec.details.snapshots.clear();
             dst_rec.details.created_at = Utc::now();
             dst_rec.instance_dir = dst_dir.clone();
-            dst_rec.disk_path = dst_dir.join("al2023-root.qcow2");
+            dst_rec.disk_path = dst_disk;
             dst_rec.seed_iso_path = dst_dir.join("seed.iso");
-            dst_rec.qmp_port = qmp_port;
             dst_rec.mac_address = mac;
 
             // Regenerate cloud-init seed.iso with new instance-id and hostname to prevent cloud-init conflict
@@ -1862,7 +1847,7 @@ where
             let parts: Vec<&str> = key.split('.').collect();
             if parts.len() == 3 && parts[0] == "local" && parts[2] == "disk" {
                 let inst_name = parts[1];
-                let (disk_path, state, current_bytes) = {
+                let (disk_path, state, current_bytes, driver) = {
                     let store = ctx.store.lock().await;
                     let rec = store
                         .data
@@ -1873,6 +1858,7 @@ where
                         rec.disk_path.clone(),
                         rec.details.state,
                         rec.details.disk_total_bytes,
+                        ctx.driver_for(rec)?,
                     )
                 };
 
@@ -1894,7 +1880,7 @@ where
                     );
                 }
 
-                ctx.driver.resize_disk(&disk_path, new_bytes).await?;
+                driver.resize_disk(&disk_path, new_bytes).await?;
             }
 
             let mut store = ctx.store.lock().await;
@@ -1948,10 +1934,62 @@ where
         }
 
         RpcRequest::Networks => {
-            let nets = detect_host_networks().await;
+            let driver = {
+                let name = ctx.store.lock().await.active_driver_name();
+                ctx.driver(&name)?
+            };
+            let nets = if driver.driver_name() == "hyperv" {
+                detect_hyperv_switches().await
+            } else {
+                detect_host_networks(driver.uses_port_forwarding()).await
+            };
             Ok(RpcResponse::NetworkList(nets))
         }
     }
+}
+
+/// Removes a purged instance from its hypervisor, then deletes its files.
+async fn purge_instance(ctx: &DaemonContext, rec: &InstanceRecord) {
+    if let Ok(driver) = ctx.driver_for(rec) {
+        if let Err(e) = driver.delete_vm(rec).await {
+            tracing::warn!("Could not remove VM for '{}': {:#}", rec.details.name, e);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&rec.instance_dir);
+}
+
+/// Hyper-V virtual switches: the networks a Hyper-V instance can join (`launch --network`).
+async fn detect_hyperv_switches() -> Vec<NetworkInterfaceInfo> {
+    let ps_cmd = "Get-VMSwitch | ForEach-Object { \"$($_.Name)|$($_.SwitchType)|$($_.NetAdapterInterfaceDescription)\" }";
+    let Ok(output) = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps_cmd])
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(3, '|');
+            let name = parts.next()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let switch_type = parts.next().unwrap_or("").trim().to_lowercase();
+            let adapter = parts.next().unwrap_or("").trim();
+            let description = if adapter.is_empty() {
+                format!("Hyper-V {} switch", switch_type)
+            } else {
+                format!("Hyper-V {} switch on {}", switch_type, adapter)
+            };
+            Some(NetworkInterfaceInfo {
+                name: name.to_string(),
+                net_type: switch_type,
+                description,
+            })
+        })
+        .collect()
 }
 
 async fn collect_instance_metrics(
@@ -1979,8 +2017,7 @@ async fn collect_instance_metrics(
         ssh.exec_command(
             &rec.details.name,
             &rec.instance_dir,
-            rec.details.ssh_port,
-            &rec.details.ssh_user,
+            &ssh_target(rec),
             &probe_cmd,
             None,
         ),
@@ -2018,7 +2055,7 @@ async fn collect_instance_metrics(
     }
 }
 
-async fn detect_host_networks() -> Vec<NetworkInterfaceInfo> {
+async fn detect_host_networks(include_user_nat: bool) -> Vec<NetworkInterfaceInfo> {
     let mut networks = Vec::new();
 
     #[cfg(windows)]
@@ -2128,13 +2165,16 @@ async fn detect_host_networks() -> Vec<NetworkInterfaceInfo> {
         }
     }
 
-    // Include ec2pass user-mode NAT virtual network
-    networks.push(NetworkInterfaceInfo {
-        name: "user-nat".to_string(),
-        net_type: "user-nat".to_string(),
-        description: "ec2pass User-mode NAT Virtual Network (10.0.2.0/24 with SSH port-forwarding)"
-            .to_string(),
-    });
+    // Include the user-mode NAT network of port-forwarding drivers (QEMU)
+    if include_user_nat {
+        networks.push(NetworkInterfaceInfo {
+            name: "user-nat".to_string(),
+            net_type: "user-nat".to_string(),
+            description:
+                "ec2pass User-mode NAT Virtual Network (10.0.2.0/24 with SSH port-forwarding)"
+                    .to_string(),
+        });
+    }
 
     networks
 }
@@ -2192,23 +2232,13 @@ mod tests {
         assert_eq!(parse_endpoint("relative/path/to/file"), None);
     }
 
-    #[test]
-    fn test_is_process_alive() {
-        // Current process must be alive
-        let current_pid = std::process::id();
-        assert!(is_process_alive(current_pid));
-
-        // Non-existent PID must be dead
-        assert!(!is_process_alive(99_999_999));
-        assert!(!is_process_alive(0));
-    }
-
     #[tokio::test]
     async fn test_detect_host_networks_has_interfaces() {
-        let nets = detect_host_networks().await;
+        let nets = detect_host_networks(true).await;
         assert!(!nets.is_empty());
-        // Always includes user-nat
         assert!(nets.iter().any(|n| n.name == "user-nat"));
+        let without_nat = detect_host_networks(false).await;
+        assert!(!without_nat.iter().any(|n| n.name == "user-nat"));
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod defaults;
 pub mod driver;
 pub mod hypervisor;
 pub mod petname;
+pub mod process;
 pub mod ssh;
 pub mod state;
 

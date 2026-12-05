@@ -2,7 +2,7 @@
 //! post-launch result reports, and host-side debug bundles.
 
 use anyhow::{Context, Result};
-use ec2ps_core::ssh::SshManager;
+use ec2ps_core::ssh::{SshManager, SshTarget};
 use ec2ps_core::state::InstanceRecord;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ pub fn is_final_status(status: &str) -> bool {
 }
 
 /// Incrementally reads new complete lines from the host-side serial console log.
-/// Handles the file being truncated when QEMU restarts.
+/// Handles the file being truncated when the VM restarts.
 pub struct ConsoleTail {
     path: PathBuf,
     offset: u64,
@@ -121,15 +121,14 @@ impl GuestLogTail {
         ssh: &SshManager,
         name: &str,
         instance_dir: &Path,
-        ssh_port: u16,
-        ssh_user: &str,
+        target: &SshTarget,
     ) -> Vec<String> {
         let cmd = format!(
             "sudo tail -n +{} /var/log/cloud-init-output.log 2>/dev/null",
             self.lines_seen + 1
         );
         let Ok((out, _, _)) = ssh
-            .exec_command(name, instance_dir, ssh_port, ssh_user, &[cmd], None)
+            .exec_command(name, instance_dir, target, &[cmd], None)
             .await
         else {
             return Vec::new();
@@ -148,8 +147,7 @@ async fn ssh_capture(ssh: &SshManager, rec: &InstanceRecord, script: &str) -> Re
         .exec_command(
             &rec.details.name,
             &rec.instance_dir,
-            rec.details.ssh_port,
-            &rec.details.ssh_user,
+            &SshTarget::from_details(&rec.details),
             &[script.to_string()],
             None,
         )

@@ -8,7 +8,29 @@ use ring::signature::KeyPair;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-use crate::defaults::{timeouts, LOOPBACK};
+use crate::defaults::timeouts;
+
+/// Where a guest's sshd is reached from the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshTarget {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+}
+
+impl SshTarget {
+    pub fn from_details(details: &ec2ps_protocol::InstanceDetails) -> Self {
+        Self {
+            host: details.ssh_host.clone(),
+            port: details.ssh_port,
+            user: details.ssh_user.clone(),
+        }
+    }
+
+    fn user_at_host(&self) -> String {
+        format!("{}@{}", self.user, self.host)
+    }
+}
 
 /// File name of the daemon's SSH private key (the public key adds `.pub`).
 pub const KEY_NAME: &str = "id_ed25519_ec2pass";
@@ -138,8 +160,7 @@ impl SshManager {
         &self,
         _instance_name: &str,
         _instance_dir: &Path,
-        ssh_port: u16,
-        ssh_user: &str,
+        target: &SshTarget,
         command: &[String],
         working_dir: Option<&str>,
     ) -> Result<(String, String, i32)> {
@@ -160,7 +181,7 @@ impl SshManager {
                     "-i",
                     &self.private_key_path.to_string_lossy(),
                     "-p",
-                    &ssh_port.to_string(),
+                    &target.port.to_string(),
                     "-o",
                     "StrictHostKeyChecking=no",
                     "-o",
@@ -169,7 +190,7 @@ impl SshManager {
                     "LogLevel=ERROR",
                     "-o",
                     "ConnectTimeout=10",
-                    &format!("{}@{}", ssh_user, LOOPBACK),
+                    &target.user_at_host(),
                     &remote_cmd,
                 ])
                 .output()
@@ -199,8 +220,7 @@ impl SshManager {
         &self,
         instance_name: &str,
         instance_dir: &Path,
-        ssh_port: u16,
-        ssh_user: &str,
+        target: &SshTarget,
         timeout_secs: u64,
     ) -> Result<()> {
         let start = std::time::Instant::now();
@@ -212,7 +232,7 @@ impl SshManager {
             let elapsed = start.elapsed().as_secs();
 
             // 1. Check if SSH TCP port is open
-            let addr = format!("{}:{}", LOOPBACK, ssh_port);
+            let addr = format!("{}:{}", target.host, target.port);
             if let Ok(Ok(_)) = tokio::time::timeout(
                 timeouts::SSH_TCP_PROBE,
                 tokio::net::TcpStream::connect(&addr),
@@ -222,21 +242,15 @@ impl SshManager {
                 // 2. Check if SSH authentication succeeds and cloud-init status is ready
                 let check_cmd = vec!["cloud-init status --wait || true".to_string()];
                 if let Ok((stdout, _stderr, code)) = self
-                    .exec_command(
-                        instance_name,
-                        instance_dir,
-                        ssh_port,
-                        ssh_user,
-                        &check_cmd,
-                        None,
-                    )
+                    .exec_command(instance_name, instance_dir, target, &check_cmd, None)
                     .await
                 {
                     if code == 0 || stdout.contains("done") || stdout.contains("status:") {
                         tracing::info!(
-                            "Instance '{}' is ready (SSH port {} responded after {}s, {} attempts)",
+                            "Instance '{}' is ready (SSH {}:{} responded after {}s, {} attempts)",
                             instance_name,
-                            ssh_port,
+                            target.host,
+                            target.port,
                             elapsed,
                             attempts
                         );
@@ -249,20 +263,19 @@ impl SshManager {
         }
 
         bail!(
-            "Timed out waiting for instance '{}' to become ready (SSH port {} not responding or cloud-init incomplete after {} seconds).",
+            "Timed out waiting for instance '{}' to become ready (SSH {}:{} not responding or cloud-init incomplete after {} seconds).",
             instance_name,
-            ssh_port,
+            target.host,
+            target.port,
             timeout_secs
         )
     }
 
     /// Transfers files or directories between Host and Guest (`ec2pass transfer`).
-    #[allow(clippy::too_many_arguments)]
     pub async fn transfer_path(
         &self,
         instance_dir: &Path,
-        ssh_port: u16,
-        ssh_user: &str,
+        target: &SshTarget,
         src: &str,
         dst: &str,
         recursive: bool,
@@ -278,11 +291,10 @@ impl SshManager {
                                 .exec_command(
                                     "instance",
                                     instance_dir,
-                                    ssh_port,
-                                    ssh_user,
+                                    target,
                                     &[format!(
                                         "sudo mkdir -p '{}' && sudo chown -R {}:{} '{}'",
-                                        p_str, ssh_user, ssh_user, p_str
+                                        p_str, target.user, target.user, p_str
                                     )],
                                     None,
                                 )
@@ -300,7 +312,7 @@ impl SshManager {
         let format_scp_endpoint = |spec: &str| -> String {
             if let Some((inst, guest_path)) = spec.split_once(':') {
                 if inst.len() > 1 && !inst.contains('/') && !inst.contains('\\') {
-                    return format!("{}@{}:{}", ssh_user, LOOPBACK, guest_path);
+                    return format!("{}:{}", target.user_at_host(), guest_path);
                 }
             }
             spec.to_string()
@@ -311,7 +323,7 @@ impl SshManager {
             "-i",
             &self.private_key_path.to_string_lossy(),
             "-P",
-            &ssh_port.to_string(),
+            &target.port.to_string(),
             "-o",
             "StrictHostKeyChecking=no",
             "-o",
@@ -335,8 +347,7 @@ impl SshManager {
     pub async fn sync_mount(
         &self,
         instance_dir: &Path,
-        ssh_port: u16,
-        ssh_user: &str,
+        target: &SshTarget,
         host_src: &str,
         guest_target: &str,
         mount_tag: Option<&str>,
@@ -349,18 +360,11 @@ impl SshManager {
         // 1. Ensure target directory exists in guest with proper ownership and write permissions
         let mkdir_cmd = vec![format!(
             "sudo mkdir -p '{0}' && sudo chown -R {1}:{1} '{0}' && sudo chmod -R u+w '{0}'",
-            guest_target, ssh_user
+            guest_target, target.user
         )];
-        self.exec_command(
-            "instance",
-            instance_dir,
-            ssh_port,
-            ssh_user,
-            &mkdir_cmd,
-            None,
-        )
-        .await
-        .context("Failed to initialize target mount directory in guest")?;
+        self.exec_command("instance", instance_dir, target, &mkdir_cmd, None)
+            .await
+            .context("Failed to initialize target mount directory in guest")?;
 
         // 2. If a mount_tag is supplied, attempt kernel 9p mount
         let mut mounted_9p = false;
@@ -370,7 +374,7 @@ impl SshManager {
                 guest_target, tag
             )];
             if let Ok((_out, _err, code)) = self
-                .exec_command("instance", instance_dir, ssh_port, ssh_user, &mnt_cmd, None)
+                .exec_command("instance", instance_dir, target, &mnt_cmd, None)
                 .await
             {
                 if code == 0 {
@@ -392,7 +396,7 @@ impl SshManager {
                 "-i",
                 &self.private_key_path.to_string_lossy(),
                 "-P",
-                &ssh_port.to_string(),
+                &target.port.to_string(),
                 "-o",
                 "StrictHostKeyChecking=no",
                 "-o",
@@ -401,7 +405,7 @@ impl SshManager {
                 "LogLevel=ERROR",
                 "-r",
                 &scp_src,
-                &format!("{}@{}:{}", ssh_user, LOOPBACK, guest_target),
+                &format!("{}:{}", target.user_at_host(), guest_target),
             ]);
 
             let status = cmd

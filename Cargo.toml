@@ -33,3 +33,4 @@ regex = "1.10"
 base64 = "0.22"
 ring = "0.17"
 libc = "0.2"
+zip = { version = "2", default-features = false, features = ["deflate"] }

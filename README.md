@@ -24,7 +24,7 @@
 - **Strict Native Hypervisors**:
   - **Linux**: Kernel-based Virtual Machine (**KVM**) via QEMU (`-enable-kvm -cpu host`) with optional software TCG fallback.
   - **macOS**: Hypervisor.framework (**HVF**) via QEMU (`-accel hvf -cpu host`).
-  - **Windows**: Windows Hypervisor Platform (**WHPX**) or native **Hyper-V**.
+  - **Windows**: native **Hyper-V** (the account must be in "Hyper-V Administrators"), as in Multipass.
 - **Two-Tier Storage Separation**: Execution binaries (`%LOCALAPPDATA%\Programs\ec2pass` or `/usr/local/bin`) and persistent VM data (`%LOCALAPPDATA%\ec2pass` or `~/.local/share/ec2pass`) are cleanly isolated. Reinstallations or updates never touch existing VM images or SSH keys.
 - **Enterprise Uninstaller**: Clean removal via GUI Settings, shell script, or batch file, with an optional `-PurgeData` flag to wipe VM disks and caches.
 
@@ -35,7 +35,7 @@
 ```text
 ec2pass/
 ├── crates/
-│   ├── ec2ps-core/        # Virtualization engine, QEMU hypervisor driver, image cache & cloud-init
+│   ├── ec2ps-core/        # Virtualization engine, QEMU and Hyper-V drivers, image cache & cloud-init
 │   ├── ec2ps-cli/         # CLI client binary (ec2pass)
 │   ├── ec2ps-daemon/      # Background virtualization management service (ec2passd)
 │   ├── ec2ps-protocol/    # IPC protocol definitions (JSON-RPC over TCP / Unix Domain Sockets)

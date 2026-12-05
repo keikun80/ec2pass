@@ -374,7 +374,7 @@ enum Commands {
 
     /// Set, to the given value, the configuration setting corresponding to the given key
     Set {
-        /// Setting key or key=value pair (e.g. local.driver=qemu)
+        /// Setting key or key=value pair (e.g. client.primary-name=dev)
         key: String,
 
         /// Optional value if key and value are passed as separate arguments
