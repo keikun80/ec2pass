@@ -150,9 +150,9 @@ $lines.Add("")
 Run-Test "5.1 Create Named Snapshot with Comment" "$Bin snapshot matrix-std -n baseline-snap -c 'Baseline clean snapshot'"
 Run-Test "5.2 List Snapshots (--snapshots)" "$Bin list --snapshots"
 Run-Test "5.3 Info Snapshots (--snapshots)" "$Bin info matrix-std --snapshots"
-Run-Test "5.4 Modify Guest State Before Restore" "$Bin exec matrix-std -- sh -c 'echo canary > /tmp/canary_file.txt && ls -l /tmp/canary_file.txt'"
+Run-Test "5.4 Modify Guest State Before Restore" "$Bin exec matrix-std -- 'echo canary > /tmp/canary_file.txt && ls -l /tmp/canary_file.txt'"
 Run-Test "5.5 Restore Snapshot" "$Bin restore matrix-std -s baseline-snap"
-Run-Test "5.6 Verify Snapshot Restored State" "$Bin exec matrix-std -- sh -c 'test ! -f /tmp/canary_file.txt && echo Canary-Reverted'"
+Run-Test "5.6 Verify Snapshot Restored State" "$Bin exec matrix-std -- 'test ! -f /tmp/canary_file.txt && echo Canary-Reverted'"
 Run-Test "5.7 Stop Single Instance" "$Bin stop matrix-specs"
 Run-Test "5.8 Stop Instance with Timeout (-t 10)" "$Bin stop matrix-ci -t 10"
 Run-Test "5.9 Clone Stopped Instance" "$Bin clone matrix-specs -n matrix-specs-clone"
@@ -184,7 +184,8 @@ Run-Test "6.14 Verify Empty Instance List" "$Bin list"
 Run-Test "6.15 Get All Configuration Settings" "$Bin get"
 Run-Test "6.16 Set Configuration Setting" "$Bin set client.primary-name=primary-test"
 Run-Test "6.17 Get Specific Configuration Setting" "$Bin get client.primary-name"
-Run-Test "6.18 Client Authentication" "$Bin authenticate ''"
+# Windows PowerShell drops an empty '' argument; with no local.passphrase set any value is accepted.
+Run-Test "6.18 Client Authentication" "$Bin authenticate matrix-test"
 
 $lines.Add("")
 if ($failedTests -ne 0) {
