@@ -35,7 +35,7 @@
 
 ### #01. `umount` 시 게스트 파일 영구 삭제(`rm -rf`) 제거 및 정상 언마운트
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-daemon/src/main.rs#L1040-L1058`](file:///Users/jason/project/ec2pass/crates/ec2ps-daemon/src/main.rs#L1040-L1058)
+  - [`crates/ec2ps-daemon/src/main.rs#L1040-L1058`](crates/ec2ps-daemon/src/main.rs#L1040-L1058)
   - `umount` RPC 처리 시 게스트 내부에서 `sudo rm -rf '<target>'/*`를 실행하여 마운트 포인트 내 파일들을 영구 삭제함.
   - 마운트 해제 후 디렉토리가 비어있는지 검사하는 E2E 테스트를 속이기 위해 작성된 매우 위험한 코드.
 - **해결 방안**:
@@ -51,7 +51,7 @@
 
 ### #02. `set local.<inst>.disk` 디스크 실제 리사이징 및 볼륨 확장 구현
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-core/src/state.rs#L160-L170`](file:///Users/jason/project/ec2pass/crates/ec2ps-core/src/state.rs#L160-L170)
+  - [`crates/ec2ps-core/src/state.rs#L160-L170`](crates/ec2ps-core/src/state.rs#L160-L170)
   - `ec2pass set local.<inst>.disk=<size>` 실행 시 `state.json` 내부의 `disk_gb` 값만 갱신하고 실제 qcow2/raw 디스크 이미지 리사이징을 수행하지 않음.
 - **해결 방안**:
   1. 인스턴스가 중지(Stopped) 상태일 때:
@@ -69,7 +69,7 @@
 
 ### #03. `clone` 시 `seed.iso` 재생성 및 `instance-id`/`hostname` 충돌 해결
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-daemon/src/main.rs#L1180-L1228`](file:///Users/jason/project/ec2pass/crates/ec2ps-daemon/src/main.rs#L1180-L1228)
+  - [`crates/ec2ps-daemon/src/main.rs#L1180-L1228`](crates/ec2ps-daemon/src/main.rs#L1180-L1228)
   - 복제(clone) 시 원본 인스턴스의 `seed.iso`를 바이트 단위로 그대로 복사함.
   - 이로 인해 원본과 복제본의 `instance-id`와 `local-hostname`이 동일하여 cloud-init이 초기화 단계를 건너뛰고, 동일 호스트명 및 SSH 호스트 키 충돌이 발생함.
 - **해결 방안**:
@@ -86,7 +86,7 @@
 
 ### #04. `mount` 명령을 1회성 `scp` 대신 실제 공유 파일시스템으로 전환
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-core/src/ssh.rs#L314-L378`](file:///Users/jason/project/ec2pass/crates/ec2ps-core/src/ssh.rs#L314-L378)
+  - [`crates/ec2ps-core/src/ssh.rs#L314-L378`](crates/ec2ps-core/src/ssh.rs#L314-L378)
   - `mount` 명령이 호스트와 게스트 간 실제 마운트가 아닌 1회성 `scp -r` 디렉토리 복사로 처리됨.
   - 호스트 파일 변경이 게스트에 실시간 반영되지 않으며, 대용량 디렉토리 마운트 시 심각한 지연 발생. `--uid-map`, `--gid-map`, `--type` 옵션 전부 무시됨.
 - **해결 방안**:
@@ -104,7 +104,7 @@
 
 ### #05. `stop -t <mins>` 지연 종료(Delayed Shutdown) 실제 백그라운드 타이머 구현
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-daemon/src/main.rs#L708-L720`](file:///Users/jason/project/ec2pass/crates/ec2ps-daemon/src/main.rs#L708-L720)
+  - [`crates/ec2ps-daemon/src/main.rs#L708-L720`](crates/ec2ps-daemon/src/main.rs#L708-L720)
   - `stop -t <minutes>` 호출 시 `rec.details.state = InstanceState::DelayedShutdown`으로 상태 값만 변경할 뿐, 타이머 태스크를 실행하지 않아 VM이 꺼지지 않음. `stop -c`도 Enum만 `Running`으로 되돌림.
 - **해결 방안**:
   1. `tokio::spawn`을 이용한 백그라운드 타이머 태스크 등록 (`HashMap<String, tokio::sync::oneshot::Sender<()>>`로 취소 채널 관리).
@@ -117,7 +117,7 @@
 
 ### #06. 스냅샷 라이브 복구(Live Restore) 시 QEMU 파일 락 충돌 해결 및 QMP 연동
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-core/src/hypervisor/qemu_common.rs`](file:///Users/jason/project/ec2pass/crates/ec2ps-core/src/hypervisor/qemu_common.rs)
+  - [`crates/ec2ps-core/src/hypervisor/qemu_common.rs`](crates/ec2ps-core/src/hypervisor/qemu_common.rs)
   - 실행 중인 VM에 대해 `qemu-img snapshot -a` 명령을 호출하면 QEMU 프로세스가 qcow2 이미지를 독점 락(exclusive lock)하고 있어 실패함.
 - **해결 방안**:
   1. VM이 실행 중(Running)인 경우:
@@ -132,7 +132,7 @@
 
 ### #07. `transfer` 인스턴스 간 직접 복사 지원 및 Windows 경로 구분자 처리 보완
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-daemon/src/main.rs#L990-L1025`](file:///Users/jason/project/ec2pass/crates/ec2ps-daemon/src/main.rs#L990-L1025)
+  - [`crates/ec2ps-daemon/src/main.rs#L990-L1025`](crates/ec2ps-daemon/src/main.rs#L990-L1025)
   - 호스트<->게스트 간 전송만 scp로 지원하며, `inst1:path` -> `inst2:path`와 같은 인스턴스 간 직접 전송 미지원.
   - Windows 호스트 환경에서 `C:\path`와 같은 드라이브 문자 콜론(`:`)이 인스턴스 식별 콜론과 오인식되는 문제 존재.
 - **해결 방안**:
@@ -149,8 +149,8 @@
 
 ### #08. 게스트 IP 주소 보고 현실화 및 하드코딩된 더미 브릿지 정리
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-core/src/state.rs#L98-L101`](file:///Users/jason/project/ec2pass/crates/ec2ps-core/src/state.rs#L98-L101) (`10.23.104.x` 가상 IP 생성)
-  - [`crates/ec2ps-daemon/src/main.rs#L1461-L1466`](file:///Users/jason/project/ec2pass/crates/ec2ps-daemon/src/main.rs#L1461-L1466) (존재하지 않는 `ec2psbr0` 하드코딩)
+  - [`crates/ec2ps-core/src/state.rs#L98-L101`](crates/ec2ps-core/src/state.rs#L98-L101) (`10.23.104.x` 가상 IP 생성)
+  - [`crates/ec2ps-daemon/src/main.rs#L1461-L1466`](crates/ec2ps-daemon/src/main.rs#L1461-L1466) (존재하지 않는 `ec2psbr0` 하드코딩)
   - QEMU 사용자 네트워크(SLIRP)는 실제 게스트에게 `10.0.2.15`를 할당하지만 데몬은 임의의 가상 IP를 반환하여 사용자가 혼란을 겪음.
 - **해결 방안**:
   1. 기본 SLIRP 모드에서는 실제 게스트 IP인 `10.0.2.15` (또는 포트 포워딩 주소인 `127.0.0.1:<forwarded_port>`)를 명확히 표기.
@@ -163,8 +163,8 @@
 
 ### #09. `launch --network` 및 `local.bridged-network` 브릿지/TAP 인터페이스 실제 바인딩
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-daemon/src/main.rs#L552`](file:///Users/jason/project/ec2pass/crates/ec2ps-daemon/src/main.rs#L552) (`networks: _`로 파라미터 폐기)
-  - [`crates/ec2ps-core/src/state.rs#L40-L216`](file:///Users/jason/project/ec2pass/crates/ec2ps-core/src/state.rs#L40-L216) (`local.bridged-network` 미사용)
+  - [`crates/ec2ps-daemon/src/main.rs#L552`](crates/ec2ps-daemon/src/main.rs#L552) (`networks: _`로 파라미터 폐기)
+  - [`crates/ec2ps-core/src/state.rs#L40-L216`](crates/ec2ps-core/src/state.rs#L40-L216) (`local.bridged-network` 미사용)
 - **해결 방안**:
   1. `--network <name>` 지정 시 QEMU 인수에 `-netdev tap,id=net0,br=<bridge_name>,helper=/usr/libexec/qemu-bridge-helper` 추가.
   2. 설정된 브릿지가 없거나 권한이 부족할 경우 명확한 에러 메시지 반환.
@@ -176,7 +176,7 @@
 
 ### #10. `list` RPC의 인스턴스 리소스 메트릭(CPU Load, Memory) 실제 수집 로직 구현
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-daemon/src/main.rs#L353-L354`](file:///Users/jason/project/ec2pass/crates/ec2ps-daemon/src/main.rs#L353-L354)
+  - [`crates/ec2ps-daemon/src/main.rs#L353-L354`](crates/ec2ps-daemon/src/main.rs#L353-L354)
   - `load: Some(0.0)`, `memory_usage: Some(0)`으로 하드코딩되어 `ec2pass list` 화면에 항상 0으로 표시됨.
 - **해결 방안**:
   1. QEMU 프로세스 PID를 기반으로 호스트 OS 리소스 조회:
@@ -196,7 +196,7 @@
 
 ### #11. 카탈로그 이미지 별칭 속임수(`ubuntu`, `minimal`) 제거 또는 실제 OS 이미지 공급
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-core/src/catalog.rs#L478-L491`](file:///Users/jason/project/ec2pass/crates/ec2ps-core/src/catalog.rs#L478-L491)
+  - [`crates/ec2ps-core/src/catalog.rs#L478-L491`](crates/ec2ps-core/src/catalog.rs#L478-L491)
   - `ubuntu`, `minimal`, `al2023-k6.12` 요청 시 실제 우분투 이미지를 내려받지 않고 모두 기본 Amazon Linux 2023 이미지로 라우팅함.
 - **해결 방안**:
   1. 공식 클라우드 이미지 URL 매핑 테이블 확장:
@@ -212,7 +212,7 @@
 
 ### #12. 데몬 RPC 토큰 기반 인증 체계 구현 및 미사용 더미 설정 키 정리
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-daemon/src/main.rs#L296-L306`](file:///Users/jason/project/ec2pass/crates/ec2ps-daemon/src/main.rs#L296-L306)
+  - [`crates/ec2ps-daemon/src/main.rs#L296-L306`](crates/ec2ps-daemon/src/main.rs#L296-L306)
   - `authenticate ''` 요청 시 항상 `true`를 반환하며, 이후 어떤 RPC 호출에서도 인증 상태를 확인하지 않음.
   - `local.privileged-mounts`, `client.apps.windows-terminal.profiles` 등 BTreeMap에만 보관되고 코드에서 전혀 쓰이지 않는 유령 설정 키 방치.
 - **해결 방안**:
@@ -229,7 +229,7 @@
 
 ### #13. Windows Hyper-V 네이티브 드라이버 완성 (cloud-init ISO 탑재, PID, vSwitch)
 - **문제점 및 현재 코드**:
-  - [`crates/ec2ps-core/src/hypervisor/windows.rs`](file:///Users/jason/project/ec2pass/crates/ec2ps-core/src/hypervisor/windows.rs)
+  - [`crates/ec2ps-core/src/hypervisor/windows.rs`](crates/ec2ps-core/src/hypervisor/windows.rs)
   - `# Add-VMDvdDrive` 코드가 주석 처리되어 `seed.iso`가 마운트되지 않음.
   - 프로세스 PID를 하드코딩(`1000`)으로 반환, Hyper-V 에러 무시(`-ErrorAction SilentlyContinue`), 네트워크 인터페이스 미구성.
 - **해결 방안**:
@@ -243,7 +243,7 @@
 
 ### #14. 테스트 스위트 내 허위/취약 검증 로직 정상화 (스냅샷 복구 검증 등)
 - **문제점 및 현재 코드**:
-  - [`tests/comprehensive_matrix_test.ps1#L155`](file:///Users/jason/project/ec2pass/tests/comprehensive_matrix_test.ps1#L155)
+  - [`tests/comprehensive_matrix_test.ps1#L155`](tests/comprehensive_matrix_test.ps1#L155)
   - 스냅샷 생성 후 canary 파일을 삭제하지 않고 복원 명령을 호출한 뒤 canary 파일이 존재함을 검사하여, 복원 기능이 실패했음에도 테스트가 통과되도록 작성됨.
 - **해결 방안**:
   1. Canary 파일 생성 -> `snapshot-create` -> Canary 파일 명시적 삭제 (`rm /tmp/canary.txt`) -> 삭제 확인 -> `snapshot-restore` -> Canary 파일 부활 검증.

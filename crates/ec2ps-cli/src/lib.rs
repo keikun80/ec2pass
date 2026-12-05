@@ -432,6 +432,23 @@ enum Commands {
     },
 }
 
+/// Input piped or redirected into `exec` (`ec2pass exec vm -- bash -s < script.sh`), read to
+/// end-of-file and base64-encoded for the daemon. `None` for a terminal or empty input, so an
+/// interactive `exec` never waits for keyboard input.
+fn piped_stdin() -> Result<Option<String>> {
+    use std::io::Read;
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
+    stdin
+        .lock()
+        .read_to_end(&mut buf)
+        .context("Failed to read stdin for exec")?;
+    Ok((!buf.is_empty()).then(|| ec2ps_core::ssh::encode_exec_input(&buf)))
+}
+
 pub async fn entry_main() {
     if let Err(err) = run_cli().await {
         eprintln!("error: {:#}", err);
@@ -493,6 +510,7 @@ async fn run_cli() -> Result<()> {
                                 name: target_alias.instance,
                                 command: exec_cmd,
                                 working_dir: wd,
+                                stdin: piped_stdin()?,
                             },
                             false,
                         )
@@ -800,6 +818,7 @@ async fn run_cli() -> Result<()> {
                     name,
                     command,
                     working_dir: effective_working_dir,
+                    stdin: piped_stdin()?,
                 },
                 false,
             )

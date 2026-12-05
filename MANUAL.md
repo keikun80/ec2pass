@@ -149,6 +149,7 @@ ec2pass exec <NAME> [-d <DIR>] -- <COMMAND...>
 * **Options**:
   * `-d, --working-directory <DIR>`: Working directory inside the guest prior to execution.
 * **Arguments**: several words after `--` are passed to the guest as separate arguments, each quoted, as in Multipass: `exec <name> -- sh -c 'a && b'` runs `sh` with the script as one argument. A single word is run by the guest's shell as a script, so `exec <name> -- 'cd /tmp && ls | wc -l'` keeps its pipes and `&&`. The working directory is quoted too.
+* **Standard input**: input piped or redirected into `exec` is passed to the guest command, read to end-of-file first (`ec2pass exec <name> -- bash -s < script.sh`, binary data included). With no input, or a terminal, the guest command sees end-of-file at once.
 * **Exit code and retries**: `exec` exits with the guest command's exit code. While the guest is still booting (sshd refusing connections or not finishing its handshake) it retries the connection up to 6 times. If the connection drops *while the command runs* (for example the command reboots the guest), `exec` exits with `255` and does **not** run the command again.
 * **Examples**:
   ```bash

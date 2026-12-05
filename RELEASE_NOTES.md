@@ -21,6 +21,10 @@
 * A failed snapshot is no longer left in the instance's snapshot list.
 * `exec` passes several words after `--` to the guest as separate, quoted arguments, as Multipass does. `exec <name> -- sh -c 'a && b'` used to run only `sh -c a`. A single word is still run as a shell script (`exec <name> -- 'a | b'`).
 * `exec -d <dir>` quotes the directory, so a path containing `'` can no longer break or extend the command.
+* `exec` passes piped or redirected input to the guest command. `exec <name> -- bash -s < script.sh` used to run an empty script.
+* On Windows, a guest command that reads stdin (`exec <name> -- cat`) no longer hangs when there is no input.
+* The daemon no longer leaves `ssh`/`scp` processes behind: a guest query that times out kills its `ssh`, and a session to a guest that stops answering ends after about 60 seconds. Before, every `info`/`list` of a guest turned off mid-query could leave one running for good.
+* `version` no longer names Amazon Linux 2023.6 as the default image.
 * A QEMU live snapshot or restore that prints any message is treated as failed, not only messages starting with `Error`.
 
 ## InhausLab ec2pass 0.1.4 Release Notes

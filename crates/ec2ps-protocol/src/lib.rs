@@ -281,6 +281,9 @@ pub enum RpcRequest {
         name: String,
         command: Vec<String>,
         working_dir: Option<String>,
+        /// Bytes piped into the client's stdin, base64-encoded; fed to the guest command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdin: Option<String>,
     },
     ShellInfo {
         name: Option<String>,

@@ -493,7 +493,8 @@ where
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             driver: ctx.store.lock().await.active_driver_name(),
-            default_image: "Amazon Linux 2023.6 LTS (al2023)".to_string(),
+            // The release launched by default is the newest on the CDN, so name no version.
+            default_image: "Amazon Linux 2023 LTS (al2023)".to_string(),
         }),
 
         RpcRequest::Authenticate { passphrase } => {
@@ -1367,7 +1368,12 @@ where
             name,
             command,
             working_dir,
+            stdin,
         } => {
+            let input = stdin
+                .as_deref()
+                .map(ec2ps_core::ssh::decode_exec_input)
+                .transpose()?;
             let (instance_dir, target, state) = {
                 let store = ctx.store.lock().await;
                 let rec = store
@@ -1388,12 +1394,13 @@ where
 
             let (stdout, stderr, exit_code) = ctx
                 .ssh
-                .exec_command(
+                .exec_command_with_input(
                     &name,
                     &instance_dir,
                     &target,
                     &command,
                     working_dir.as_deref(),
+                    input.as_deref(),
                 )
                 .await?;
 

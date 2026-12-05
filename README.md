@@ -111,7 +111,7 @@ ec2pass purge
 
 ## Installation & Packaging
 
-See [BUILD_AND_RELEASE.md](file:///Users/jason/project/ec2pass/BUILD_AND_RELEASE.md) for detailed compilation instructions.
+See [BUILD_AND_RELEASE.md](BUILD_AND_RELEASE.md) for detailed compilation instructions.
 
 - **Windows**: Run `ec2pass-setup.exe` or `Setup.bat`.
 - **macOS**: Extract `ec2pass-macos-universal.tar.gz` and run `sudo ./install.sh`.
