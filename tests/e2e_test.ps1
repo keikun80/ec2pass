@@ -81,6 +81,9 @@ try {
     # Test 7: user-data debugging. A failing script must not fail the launch; the report,
     # trace, guest log and bundle must still be produced.
     Write-Host -NoNewline "[7/8] Testing user-data debug report, --trace and logs... "
+    # 2>&1 on a native exe wraps stderr lines in error records; with "Stop" the first one
+    # (the image progress line) would abort the test.
+    $ErrorActionPreference = "Continue"
     $dbgVm = "$testVm-dbg"
     $udFile = [System.IO.Path]::GetTempFileName()
     # LF line endings: the guest runs this with bash.
@@ -99,6 +102,7 @@ try {
     & $bin logs $dbgVm | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "logs (console) failed" }
     & $bin delete $dbgVm --purge | Out-Null
+    $ErrorActionPreference = "Stop"
     Write-Host "PASSED" -ForegroundColor Green
 
     # Test 8: Stop, snapshot, delete, purge
