@@ -148,6 +148,7 @@ ec2pass exec <NAME> [-d <DIR>] -- <COMMAND...>
 ```
 * **Options**:
   * `-d, --working-directory <DIR>`: Working directory inside the guest prior to execution.
+* **Arguments**: several words after `--` are passed to the guest as separate arguments, each quoted, as in Multipass: `exec <name> -- sh -c 'a && b'` runs `sh` with the script as one argument. A single word is run by the guest's shell as a script, so `exec <name> -- 'cd /tmp && ls | wc -l'` keeps its pipes and `&&`. The working directory is quoted too.
 * **Exit code and retries**: `exec` exits with the guest command's exit code. While the guest is still booting (sshd refusing connections or not finishing its handshake) it retries the connection up to 6 times. If the connection drops *while the command runs* (for example the command reboots the guest), `exec` exits with `255` and does **not** run the command again.
 * **Examples**:
   ```bash
@@ -159,6 +160,10 @@ ec2pass exec <NAME> [-d <DIR>] -- <COMMAND...>
 
   # Run command from a specific directory
   ec2pass exec ec2-dev -d /var/log -- ls -la
+
+  # Shell syntax: one quoted script, or sh -c
+  ec2pass exec ec2-dev -- 'grep -c processor /proc/cpuinfo && free -m'
+  ec2pass exec ec2-dev -- sh -c 'echo $HOME'
   ```
 
 ---

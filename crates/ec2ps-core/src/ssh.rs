@@ -70,6 +70,37 @@ fn is_pre_session_ssh_failure(stderr: &str) -> bool {
     .any(|m| stderr.contains(m))
 }
 
+/// Quotes one word for a POSIX shell. Words made only of characters the shell treats
+/// literally are left as they are, so simple commands stay readable in logs.
+pub fn shell_quote(word: &str) -> String {
+    let literal = |c: char| c.is_ascii_alphanumeric() || "_-./=:,@%+".contains(c);
+    if !word.is_empty() && word.chars().all(literal) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// Builds the command line sshd hands to the guest's shell.
+///
+/// One element is a shell script and is sent unchanged (`exec vm -- 'a && b'`, and every
+/// internal caller). Several elements are an argument vector, as in Multipass: each one is
+/// quoted, so `exec vm -- sh -c 'a && b'` reaches `sh` as three arguments.
+fn remote_command(command: &[String], working_dir: Option<&str>) -> String {
+    let body = match command {
+        [script] => script.clone(),
+        argv => argv
+            .iter()
+            .map(|w| shell_quote(w))
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    match working_dir {
+        Some(wd) => format!("cd {} && {}", shell_quote(wd), body),
+        None => body,
+    }
+}
+
 pub struct SshManager {
     _key_dir: PathBuf,
     private_key_path: PathBuf,
@@ -168,11 +199,7 @@ impl SshManager {
             bail!("Command cannot be empty");
         }
 
-        let remote_cmd = if let Some(wd) = working_dir {
-            format!("cd '{}' && {}", wd, command.join(" "))
-        } else {
-            command.join(" ")
-        };
+        let remote_cmd = remote_command(command, working_dir);
 
         let mut last_res = (String::new(), String::new(), 1);
         for attempt in 1..=timeouts::SSH_MAX_ATTEMPTS {
@@ -540,6 +567,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn words(ws: &[&str]) -> Vec<String> {
+        ws.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn test_shell_quote() {
+        assert_eq!(shell_quote("ls"), "ls");
+        assert_eq!(shell_quote("/etc/os-release"), "/etc/os-release");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("$HOME"), "'$HOME'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn test_remote_command_single_element_is_a_script() {
+        assert_eq!(
+            remote_command(&words(&["echo hi > /tmp/x && cat /tmp/x"]), None),
+            "echo hi > /tmp/x && cat /tmp/x"
+        );
+    }
+
+    #[test]
+    fn test_remote_command_quotes_each_argument() {
+        assert_eq!(
+            remote_command(&words(&["sh", "-c", "test ! -f /tmp/c && echo ok"]), None),
+            "sh -c 'test ! -f /tmp/c && echo ok'"
+        );
+        assert_eq!(
+            remote_command(&words(&["echo", "it's", ""]), None),
+            r"echo 'it'\''s' ''"
+        );
+    }
+
+    #[test]
+    fn test_remote_command_quotes_working_directory() {
+        assert_eq!(
+            remote_command(&words(&["pwd"]), Some("/home/ec2-user/my dir")),
+            "cd '/home/ec2-user/my dir' && pwd"
+        );
+        assert_eq!(
+            remote_command(&words(&["ls"]), Some("/tmp/x'; rm -rf ~; '")),
+            r"cd '/tmp/x'\''; rm -rf ~; '\''' && ls"
+        );
     }
 
     #[test]

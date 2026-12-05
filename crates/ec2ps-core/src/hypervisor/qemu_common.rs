@@ -551,8 +551,9 @@ impl super::VirtualMachineDriver for QemuDriver {
         match self
             .send_hmp_command(rec.qmp_port, &format!("savevm {}", snapshot_name))
             .await
+            .and_then(|out| silent_hmp_result("savevm", &out))
         {
-            Ok(_) => Ok(()),
+            Ok(()) => Ok(()),
             Err(e) => {
                 tracing::warn!(
                     "QMP live snapshot failed ({:?}), falling back to offline disk snapshot",
@@ -564,8 +565,49 @@ impl super::VirtualMachineDriver for QemuDriver {
     }
 
     async fn restore_live_snapshot(&self, rec: &InstanceRecord, snapshot_name: &str) -> Result<()> {
-        self.send_hmp_command(rec.qmp_port, &format!("loadvm {}", snapshot_name))
+        let out = self
+            .send_hmp_command(rec.qmp_port, &format!("loadvm {}", snapshot_name))
             .await?;
+        silent_hmp_result("loadvm", &out)
+    }
+}
+
+/// `savevm` and `loadvm` print nothing when they succeed (QEMU 11.1 returns `""` over
+/// `human-monitor-command`); any text is a failure, whatever its wording, and must not be
+/// reported as a snapshot taken or restored.
+fn silent_hmp_result(cmd: &str, output: &str) -> Result<()> {
+    let text = output.trim();
+    if text.is_empty() {
         Ok(())
+    } else {
+        bail!("HMP {} failed: {}", cmd, text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_silent_hmp_result() {
+        assert!(silent_hmp_result("savevm", "").is_ok());
+        assert!(silent_hmp_result("loadvm", "\r\n").is_ok());
+        // Texts returned by QEMU 11.1 for real failures.
+        assert!(silent_hmp_result(
+            "loadvm",
+            "Error: Snapshot 'nosuch' does not exist in one or more devices\r\n"
+        )
+        .is_err());
+        assert!(silent_hmp_result(
+            "savevm",
+            "Error: Device 'virtio1' is writable but does not support snapshots\r\n"
+        )
+        .is_err());
+        // Wording that does not start with "Error" is still a failure.
+        assert!(silent_hmp_result(
+            "savevm",
+            "Migration is disabled when VirtFS export path is mounted"
+        )
+        .is_err());
     }
 }

@@ -19,6 +19,9 @@
 
 * A launch that times out now says whether SSH never answered, the guest never reported an address, or cloud-init did not finish, and points to `console.log`.
 * A failed snapshot is no longer left in the instance's snapshot list.
+* `exec` passes several words after `--` to the guest as separate, quoted arguments, as Multipass does. `exec <name> -- sh -c 'a && b'` used to run only `sh -c a`. A single word is still run as a shell script (`exec <name> -- 'a | b'`).
+* `exec -d <dir>` quotes the directory, so a path containing `'` can no longer break or extend the command.
+* A QEMU live snapshot or restore that prints any message is treated as failed, not only messages starting with `Error`.
 
 ## InhausLab ec2pass 0.1.4 Release Notes
 
