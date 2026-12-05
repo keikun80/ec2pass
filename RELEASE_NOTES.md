@@ -1,5 +1,43 @@
 # InhausLab ec2pass Release Notes
 
+## InhausLab ec2pass 0.2.1 Release Notes
+
+**Release Version**: `0.2.1`  
+**Release Date**: 2026-12-05  
+**Target Architecture**: macOS Darwin (x86_64 / Apple Silicon Universal 2), Linux (x86_64), Windows 11 (x86_64)
+
+---
+
+### Overview
+
+`ec2pass` 0.2.1 handles a guest kernel panic during launch instead of waiting for the timeout, and makes the Linux end-to-end suite fail when it cannot launch a VM. There are no breaking changes; upgrade in place from 0.2.0.
+
+### Fixes
+
+* `launch` watches the serial console for a guest kernel panic while waiting for boot.
+  * Without hardware acceleration (QEMU TCG), the Amazon Linux 2023 kernel's early timer check fails on about 1 boot in 6 ("IO-APIC + timer doesn't work"). The guest is reset and booted again, up to 2 times.
+  * Anywhere else, or once the retries are used up, `launch` stops the instance and fails at once, naming the panic and pointing to `console.log`. Before, it waited for the full timeout, because QEMU keeps the SSH port forward open after the guest panics.
+
+### Testing
+
+* `tests/e2e_test.sh` fails stages 4-8 when QEMU is not installed, instead of skipping them and reporting success. Set `E2E_ALLOW_SKIP_LAUNCH=1` for an explicit partial run of stages 1-3.
+* On Linux without `/dev/kvm`, `tests/e2e_test.sh` sets `EC2PASS_ALLOW_UNACCELERATED` before the first CLI call, so the daemon the CLI starts inherits it.
+* Vagrant runners:
+  * Both runners check the host before `vagrant up`: free disk space, stale VirtualBox registrations whose `.vbox` file is gone, and stale Vagrant machine ids.
+  * The Linux runner defaults to `ubuntu24`, because the Amazon Linux 2023 repositories ship no QEMU system emulator.
+  * `provision.sh` no longer skips every virtualization package when one is missing.
+
+### Verification
+
+* Windows 11 (x86_64, Hyper-V): all 8 end-to-end stages pass.
+* Linux and macOS: formatting, clippy and the test suite pass in CI.
+
+### Upgrade
+
+Download the 0.2.1 package for your platform from the [release page](https://github.com/keikun80/ec2pass/releases/tag/0.2.1) and install it as described for 0.2.0 below. Instances created by 0.2.0 keep working.
+
+---
+
 ## InhausLab ec2pass 0.2.0 Release Notes
 
 **Release Version**: `0.2.0`  
