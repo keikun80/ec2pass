@@ -27,7 +27,7 @@ brew install --cask vagrant virtualbox
 
 ## 2. One-Click Automated Runner (PowerShell)
 
-Executing the host runner script from the project root will automatically perform the entire pipeline: **Provision VM -> Configure Environment -> Compile Source Code -> Run Unit Tests -> Run 7-Stage E2E Integration Tests -> Shutdown**:
+Executing the host runner script from the project root will automatically perform the entire pipeline: **Provision VM -> Configure Environment -> Compile Source Code -> Run Unit Tests -> Run 8-Stage E2E Integration Tests -> Shutdown**:
 
 ```powershell
 # Default run (VM automatically suspends after tests complete)
@@ -60,7 +60,7 @@ VM_CPUS="4" VM_MEMORY="8192" vagrant up
 # Connect to the guest VM via SSH
 vagrant ssh
 
-# Run the build and 7-stage E2E test script inside the guest
+# Run the build and 8-stage E2E test script inside the guest
 bash /vagrant/packaging/vagrant/build_and_test.sh
 ```
 
@@ -103,7 +103,32 @@ vagrant winrm win11
 vagrant halt win11
 ```
 
-### 3.5 Teardown and Cleanup
+### 3.5 Linux Runner from macOS / Linux Hosts
+```bash
+# Full pipeline on ubuntu24 (default): build, unit tests, 8-stage E2E, release archive
+bash packaging/vagrant/run_vagrant_test.sh
+
+# Another machine from the Vagrantfile: debian12, rocky9 or al2023
+bash packaging/vagrant/run_vagrant_test.sh debian12
+
+# Hosts without VT-x passthrough boot the nested guest under TCG; give it longer
+E2E_LAUNCH_TIMEOUT=1800 bash packaging/vagrant/run_vagrant_test.sh
+```
+
+> **al2023 cannot run the full E2E suite.** The Amazon Linux 2023 repositories ship no QEMU
+> system emulator (only `qemu-img`), so `tests/e2e_test.sh` fails at stages 4-8 there. Use al2023
+> for build checks; set `E2E_ALLOW_SKIP_LAUNCH=1` to run only stages 1-3 as an explicit partial run.
+
+### 3.6 Troubleshooting Host Preflight
+Both host runners source `packaging/vagrant/preflight.sh` before `vagrant up`:
+
+| Check | What it does | Override |
+| :--- | :--- | :--- |
+| Free disk | Stops when the host has less than 15 GB (Linux) / 30 GB (Windows 11) free | `MIN_FREE_GB=<n>`, `SKIP_DISK_CHECK=1` |
+| Stale VirtualBox registrations | Lists `<inaccessible>` VMs whose `.vbox` file is gone and stops; Vagrant otherwise aborts with `E_ACCESSDENIED` from `showvminfo`, even for another project's VM | `CLEAN_STALE_VMS=1` unregisters them |
+| Stale Vagrant id | Removes `.vagrant/machines/<name>/virtualbox/id` when it points at a VM VirtualBox no longer has, so the VM is recreated | — |
+
+### 3.7 Teardown and Cleanup
 ```bash
 # Suspend or halt the VMs (preserves state)
 vagrant halt al2023
@@ -126,6 +151,7 @@ vagrant destroy -f win11
 | **`packaging/vagrant/provision_win11.ps1`** | Windows 11 initial boot script: configures execution policy, installs Git and Rust MSVC toolchain. |
 | **`packaging/vagrant/build_and_test.sh`** | Runs inside Linux guest: compiles, runs unit tests, and executes `tests/e2e_test.sh`. |
 | **`packaging/vagrant/build_and_test_win11.ps1`** | Runs inside Windows 11 guest: compiles `ec2pass.exe`, runs unit tests, runs `tests/e2e_test.ps1`, and creates `.zip` release. |
-| **`packaging/vagrant/run_vagrant_test.sh`** | Host automation runner for Linux (`al2023`) build and test. |
+| **`packaging/vagrant/run_vagrant_test.sh`** | Host automation runner for Linux build and test (`ubuntu24` by default; pass a machine name to change). |
+| **`packaging/vagrant/preflight.sh`** | Host checks sourced by the runners: free disk, stale VirtualBox registrations, stale Vagrant ids. |
 | **`packaging/vagrant/run_vagrant_win11_test.sh`** | Host automation runner for Windows 11 (`win11`) build and test. |
 | **`packaging/vagrant/run_vagrant_test.ps1`** | One-click automated test runner for Windows hosts. |

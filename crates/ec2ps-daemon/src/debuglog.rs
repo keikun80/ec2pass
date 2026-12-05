@@ -29,6 +29,22 @@ pub fn is_final_status(status: &str) -> bool {
     matches!(status, "done" | "error" | "degraded" | "disabled") || status.starts_with("degraded")
 }
 
+/// Guest kernel panics in serial-console text, oldest first, as their messages.
+/// A panicked guest never boots, but QEMU's user-mode port forward still accepts TCP
+/// connections, so without this check the launch waits out its whole timeout. The
+/// console keeps accumulating across a reset, so a count above the last one seen is a
+/// new panic. The kernel's closing `---[ end Kernel panic ...` line is not counted.
+pub fn kernel_panics(console: &str) -> Vec<String> {
+    console
+        .lines()
+        .filter(|l| !l.contains("end Kernel panic"))
+        .filter_map(|l| {
+            l.find("Kernel panic - not syncing:")
+                .map(|i| l[i..].trim_end().to_string())
+        })
+        .collect()
+}
+
 /// Incrementally reads new complete lines from the host-side serial console log.
 /// Handles the file being truncated when the VM restarts.
 pub struct ConsoleTail {
@@ -315,6 +331,25 @@ mod tests {
         assert!(is_final_status("degraded done"));
         assert!(!is_final_status("running"));
         assert!(!is_final_status("not run"));
+    }
+
+    #[test]
+    fn test_kernel_panics() {
+        let one = "[    0.721029] ..MP-BIOS bug: 8254 timer not connected to IO-APIC\n\
+                   [    1.388985] Kernel panic - not syncing: IO-APIC + timer doesn't work!  Boot with apic=debug.\n\
+                   [    1.395910] ---[ end Kernel panic - not syncing: IO-APIC + timer doesn't work! ]---\n";
+        assert_eq!(
+            kernel_panics(one),
+            vec![
+                "Kernel panic - not syncing: IO-APIC + timer doesn't work!  Boot with apic=debug."
+            ]
+        );
+        // After a reset the console accumulates: a second panic counts separately.
+        let two = format!(
+            "{one}SeaBIOS\n[    1.2] Kernel panic - not syncing: VFS: Unable to mount root fs\n"
+        );
+        assert_eq!(kernel_panics(&two).len(), 2);
+        assert!(kernel_panics("localhost login:\ncloud-init finished\n").is_empty());
     }
 
     #[test]

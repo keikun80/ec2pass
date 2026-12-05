@@ -30,6 +30,14 @@ fi
 # Unaccelerated (TCG) hosts, e.g. nested VMs without VT-x, need far longer to boot.
 LAUNCH_TIMEOUT="${E2E_LAUNCH_TIMEOUT:-300}"
 
+# Linux without /dev/kvm (e.g. a nested VM with no VT-x) can only run QEMU under TCG,
+# which ec2passd refuses unless this is set. Export it before the first CLI call: the CLI
+# auto-starts ec2passd, and that daemon inherits this environment.
+if [ "$(uname -s)" = "Linux" ] && [ ! -e /dev/kvm ]; then
+    echo -e "${YELLOW}Note: /dev/kvm not found; VM stages run unaccelerated (TCG).${NC}"
+    export EC2PASS_ALLOW_UNACCELERATED=1
+fi
+
 # Ensure background daemon is running
 DAEMON_PID=""
 cleanup() {
@@ -127,7 +135,12 @@ if command -v qemu-system-x86_64 >/dev/null 2>&1 || command -v qemu-system-aarch
     echo -e "${GREEN}PASSED${NC}"
 
     echo -e "\n${GREEN}ALL 8 E2E INTEGRATION TESTS PASSED SUCCESSFULLY!${NC}"
+elif [ "${E2E_ALLOW_SKIP_LAUNCH:-0}" = "1" ]; then
+    echo -e "[4-8/8] ${YELLOW}SKIPPED: no QEMU system emulator on this host (E2E_ALLOW_SKIP_LAUNCH=1).${NC}"
+    echo -e "        Only stages 1-3 ran; the VM launch lifecycle was not tested."
 else
-    echo -e "[4-7/8] ${YELLOW}Note: qemu-system-x86_64 not present in this lightweight build environment; full VM launch lifecycle skipped.${NC}"
-    echo -e "        ${GREEN}CLI commands, remote AWS catalog, network queries, and protocol RPCs verified successfully!${NC}"
+    echo -e "[4-8/8] ${RED}FAILED: no QEMU system emulator (qemu-system-x86_64 / qemu-system-aarch64 / qemu-kvm) found.${NC}"
+    echo -e "        Stages 4-8 launch a VM and cannot run without it. Install QEMU, or set"
+    echo -e "        E2E_ALLOW_SKIP_LAUNCH=1 to run only stages 1-3 and report them as a partial run."
+    exit 1
 fi
