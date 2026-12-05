@@ -53,6 +53,12 @@ pub fn read_qemu_log_tail(instance_dir: &std::path::Path) -> String {
     }
 }
 
+/// Whether QEMU runs unaccelerated: a Linux host without `/dev/kvm` falls back to TCG.
+/// macOS always uses HVF, and Windows hosts use Hyper-V instead of QEMU.
+pub fn uses_tcg() -> bool {
+    cfg!(target_os = "linux") && !std::path::Path::new("/dev/kvm").exists()
+}
+
 /// Platform-agnostic QEMU Hypervisor Driver.
 pub struct QemuDriver {
     pub qemu_bin: String,
@@ -334,7 +340,7 @@ impl QemuDriver {
         }
 
         if cfg!(target_os = "linux") {
-            if std::path::Path::new("/dev/kvm").exists() {
+            if !uses_tcg() {
                 args.extend([
                     "-enable-kvm".to_string(),
                     "-cpu".to_string(),
@@ -370,6 +376,14 @@ impl super::VirtualMachineDriver for QemuDriver {
 
     fn failure_details(&self, rec: &InstanceRecord) -> String {
         format!("QEMU exited: {}", read_qemu_log_tail(&rec.instance_dir))
+    }
+
+    fn retries_boot_panic(&self) -> bool {
+        uses_tcg()
+    }
+
+    async fn reset_vm(&self, rec: &InstanceRecord) -> Result<()> {
+        self.send_qmp_command(rec.qmp_port, "system_reset").await
     }
 
     async fn create_overlay_disk(

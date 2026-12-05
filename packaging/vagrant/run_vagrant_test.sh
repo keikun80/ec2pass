@@ -12,7 +12,9 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-TARGET_VM="${1:-al2023}"
+# ubuntu24 by default: its repos ship qemu-system-x86, which the E2E launch stages need.
+# The al2023 box has no QEMU system emulator (only qemu-img), so it can build but not run E2E.
+TARGET_VM="${1:-ubuntu24}"
 
 echo -e "${BLUE}================================================================${NC}"
 echo -e "${BLUE}  InhausLab ec2pass Vagrant Linux Build & Test ($TARGET_VM)     ${NC}"
@@ -27,6 +29,10 @@ if ! command -v vagrant >/dev/null 2>&1; then
 fi
 
 echo -e "Detected Vagrant: ${GREEN}$(vagrant --version)${NC}"
+
+# shellcheck source=packaging/vagrant/preflight.sh
+source "$SCRIPT_DIR/preflight.sh"
+vagrant_preflight "$TARGET_VM" "${MIN_FREE_GB:-15}"
 
 # 2. Boot Vagrant VM
 echo -e "\n${YELLOW}[1/4] Booting Vagrant VM (${TARGET_VM})...${NC}"

@@ -10,7 +10,7 @@ on:
       tag:
         description: 'Release Tag (e.g. 0.1.1)'
         required: true
-        default: '0.2.0'
+        default: '0.2.1'
 
 permissions:
   contents: write

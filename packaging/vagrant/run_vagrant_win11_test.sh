@@ -32,12 +32,10 @@ if ! command -v VBoxManage >/dev/null 2>&1; then
 fi
 echo -e "Detected VirtualBox: ${GREEN}$(VBoxManage --version)${NC}"
 
-# 3. Check Available Disk Space
-AVAIL_GB=$(df -g / | awk 'NR==2 {print $4}')
-echo -e "Host Available Disk Space: ${CYAN}${AVAIL_GB} GB${NC}"
-if [ "$AVAIL_GB" -lt 30 ]; then
-    echo -e "${YELLOW}Warning: Windows 11 box download and virtual disk typically require ~30 GB of free space.${NC}"
-fi
+# 3. Disk space, stale VirtualBox registrations and stale Vagrant ids
+# shellcheck source=packaging/vagrant/preflight.sh
+source "$SCRIPT_DIR/preflight.sh"
+vagrant_preflight win11 "${MIN_FREE_GB:-30}"
 
 # 4. Check if box is already cached
 BOX_NAME="${VAGRANT_WIN11_BOX:-gusztavvargadr/windows-11}"

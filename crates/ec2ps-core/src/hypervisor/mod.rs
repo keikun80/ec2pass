@@ -78,6 +78,18 @@ pub trait VirtualMachineDriver: Send + Sync {
         String::new()
     }
 
+    /// Whether a guest kernel panic during boot may be cleared with `reset_vm` and retried.
+    /// True only for unaccelerated (TCG) QEMU, where the AL2023 kernel's early timer check
+    /// intermittently fails ("IO-APIC + timer doesn't work") because emulation is slow.
+    fn retries_boot_panic(&self) -> bool {
+        false
+    }
+
+    /// Hard-resets the guest (power cycle without stopping the hypervisor process).
+    async fn reset_vm(&self, _rec: &InstanceRecord) -> Result<()> {
+        anyhow::bail!("reset is not supported by this hypervisor driver")
+    }
+
     /// Gracefully powers down or forces off the virtual machine.
     async fn stop_vm(&self, rec: &InstanceRecord, force: bool) -> Result<()>;
 

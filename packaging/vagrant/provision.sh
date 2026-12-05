@@ -38,14 +38,16 @@ if [[ "$DISTRO_ID" =~ ^(rocky|almalinux|rhel|centos|fedora|amzn)$ ]] || [[ "$DIS
         which \
         ca-certificates 2>/dev/null || true
 
-    dnf install -y \
+    # Install whatever this distro's repos have; strict=0 keeps one missing name
+    # (Amazon Linux 2023 ships no qemu-kvm/libvirt/genisoimage) from dropping the rest.
+    dnf install -y --setopt=strict=0 \
         qemu-kvm \
         qemu-img \
         libvirt \
         libvirt-client \
         openssh-clients \
         genisoimage \
-        xorriso 2>/dev/null || true
+        xorriso || true
 
     if [ -f /usr/libexec/qemu-kvm ] && [ ! -f /usr/bin/qemu-system-x86_64 ]; then
         ln -sf /usr/libexec/qemu-kvm /usr/bin/qemu-system-x86_64
@@ -63,7 +65,6 @@ elif [[ "$DISTRO_ID" =~ ^(debian|ubuntu)$ ]] || [[ "$DISTRO_LIKE" =~ debian ]]; 
         curl \
         wget \
         tar \
-        which \
         ca-certificates \
         openssh-client \
         qemu-system-x86 \
@@ -107,6 +108,20 @@ echo "[4/4] Verifying installed toolchains..."
 su - vagrant -c "rustc --version" || true
 su - vagrant -c "cargo --version" || true
 qemu-img --version | head -n 1 || true
+QEMU_SYSTEM=""
+for q in qemu-system-x86_64 qemu-system-aarch64 qemu-kvm /usr/libexec/qemu-kvm; do
+    if command -v "$q" >/dev/null 2>&1 || [ -x "$q" ]; then
+        QEMU_SYSTEM="$q"
+        break
+    fi
+done
+if [ -n "$QEMU_SYSTEM" ]; then
+    echo "  [OK] QEMU system emulator: $("$QEMU_SYSTEM" --version | head -n 1)"
+else
+    echo "  [WARN] No QEMU system emulator is available from $DISTRO_ID's repositories."
+    echo "         This VM can build ec2pass, but tests/e2e_test.sh stages 4-8 will fail here."
+    echo "         Use the ubuntu24, debian12 or rocky9 machine for the full E2E suite."
+fi
 
 echo "================================================================"
 echo "  Provisioning Completed Successfully for $DISTRO_ID!"

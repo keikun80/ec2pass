@@ -31,6 +31,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
+/// Resets allowed for guest kernel panics during an unaccelerated (TCG) boot. Measured in a
+/// nested TCG VM, about 1 boot in 6 panics, so three tries fail roughly 1 launch in 200.
+const MAX_BOOT_PANIC_RESETS: u32 = 2;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "ec2passd",
@@ -758,6 +762,8 @@ where
             let mut console = debuglog::ConsoleTail::new(instance_dir.join("console.log"));
             let mut guest_log = debuglog::GuestLogTail::default();
             let mut ssh_seen = false;
+            let mut panics_seen = 0usize;
+            let mut panic_resets = 0u32;
 
             while start_wait.elapsed() < std::time::Duration::from_secs(timeout_secs) {
                 let elapsed = start_wait.elapsed().as_secs();
@@ -778,6 +784,52 @@ where
                     for line in console.read_new_lines() {
                         send_log(writer, &format!("console    | {}", line)).await?;
                     }
+                }
+
+                // A panicked guest keeps QEMU (and its SSH port forward) alive. Under TCG the
+                // AL2023 kernel's early timer check fails intermittently, so reset and retry
+                // there; otherwise, or once retries run out, fail now instead of at the timeout.
+                let console_path = instance_dir.join("console.log");
+                let panics = std::fs::read_to_string(&console_path)
+                    .map(|text| debuglog::kernel_panics(&text))
+                    .unwrap_or_default();
+                if panics.len() > panics_seen {
+                    panics_seen = panics.len();
+                    let panic = panics.last().cloned().unwrap_or_default();
+                    if driver.retries_boot_panic() && panic_resets < MAX_BOOT_PANIC_RESETS {
+                        panic_resets += 1;
+                        send_progress(
+                            writer,
+                            "Waiting",
+                            &format!(
+                                "Guest kernel panicked during unaccelerated (TCG) boot; rebooting ({}/{}): {}",
+                                panic_resets, MAX_BOOT_PANIC_RESETS, panic
+                            ),
+                            Some(pct),
+                        )
+                        .await?;
+                        if driver.reset_vm(&record).await.is_ok() {
+                            tokio::time::sleep(timeouts::SSH_READY_POLL).await;
+                            continue;
+                        }
+                    }
+                    let _ = driver.stop_vm(&record, true).await;
+                    record.details.state = InstanceState::Stopped;
+                    record.pid = None;
+                    let mut store = ctx.store.lock().await;
+                    store.data.instances.insert(instance_name.clone(), record);
+                    store.save()?;
+                    bail!(
+                        "The guest kernel of '{}' panicked while booting{}: {}. See {} for the boot log.",
+                        instance_name,
+                        if panic_resets > 0 {
+                            format!(" (after {} reboot(s))", panic_resets)
+                        } else {
+                            String::new()
+                        },
+                        panic,
+                        console_path.display()
+                    );
                 }
 
                 // 1. Find the guest's sshd and check that its TCP port is open
